@@ -122,6 +122,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         meta = dict(reader.metadata())
         if not args.include_schema_b64:
             meta.pop("arrow_schema", None)
+            if isinstance(meta.get("lanes"), list):
+                meta["lanes"] = [{k: v for k, v in lane.items() if k != "schema"} for lane in meta["lanes"]]
         out = {
             "header": {k: str(v) if not isinstance(v, (int, float, bool, str, type(None))) else v for k, v in reader.header().items()},
             "schema": [{"name": f.name, "type": str(f.type), "nullable": f.nullable} for f in reader.schema()],
@@ -134,7 +136,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arrowtiles",
-        description="ArrowTiles v0.1 builder, validator, and inspector",
+        description="ArrowTiles builder, validator, and inspector",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -203,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--threads", type=int, default=None)
     p_build.set_defaults(func=_cmd_build)
 
-    p_val = sub.add_parser("validate", help="Validate an .arrowtiles archive against SPEC.md v0.1")
+    p_val = sub.add_parser("validate", help="Validate an .arrowtiles archive against SPEC.md")
     p_val.add_argument("file", help="Path to .arrowtiles archive")
     p_val.add_argument("--expected-input-rows", type=int, default=None)
     p_val.add_argument("--max-tiles", type=int, default=None, help="Optional limit on tiles scanned")

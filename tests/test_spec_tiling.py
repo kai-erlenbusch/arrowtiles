@@ -152,14 +152,14 @@ def test_spec_0x_minor_version_and_required_features_gates(tmp_path: Path) -> No
         show_progress=False,
     )
 
-    # 2. Future 0.x minor version `"0.2"` (while major == 0) must be rejected by both validator and reader
-    v02_path = tmp_path / "pts_v02.arrowtiles"
-    _rewrite_metadata(out_path, v02_path, lambda m: m.__setitem__("version", "0.2"))
-    res_v02 = validate_file(v02_path)
-    assert not res_v02.ok
-    assert any("minor version" in e and "0.2" in e for e in res_v02.errors)
-    with pytest.raises(ValueError, match=r"minor version.*0\.2"):
-        ArrowTilesReader(v02_path)
+    # 2. Future 0.x minor version `"0.3"` (while major == 0) must be rejected by both validator and reader
+    v03_path = tmp_path / "pts_v03.arrowtiles"
+    _rewrite_metadata(out_path, v03_path, lambda m: m.__setitem__("version", "0.3"))
+    res_v03 = validate_file(v03_path)
+    assert not res_v03.ok
+    assert any("minor version" in e and "0.3" in e for e in res_v03.errors)
+    with pytest.raises(ValueError, match=r"minor version.*0\.3"):
+        ArrowTilesReader(v03_path)
 
     # 3. Malformed version strings (`"0.1.1"`, `"0.x"`) must be rejected
     bad_ver_path = tmp_path / "pts_bad_ver.arrowtiles"

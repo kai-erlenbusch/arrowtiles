@@ -1,4 +1,4 @@
-"""ArrowTiles v0.1 archive validator (with v0.0 legacy compatibility mode)."""
+"""ArrowTiles archive validator for v0.1 and draft v0.2 (with v0.0 legacy compatibility mode)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import pyarrow.ipc as ipc
 from pmtiles.reader import Reader, all_tiles, zxy_to_tileid
 from pmtiles.tile import Compression, TileType
 
+from arrowtiles._validate_v02 import MAP_ONLY_KEYS, REQUIRED_V02_KEYS, V02Validator
 from arrowtiles._zstd import zstd_decompress
 
 RANGE_WARN_BYTES = 16 * 1024 * 1024  # 16 MiB advisory warning (SPEC.md §2.5 SHOULD)
@@ -90,6 +91,78 @@ class ValidationResult:
         }
 
 
+def _check_piece_size(size: int, coord: tuple[int, int, int] | None) -> tuple[str | None, str | None]:
+    """Return `(error, warning)` for the largest compressed tile or piece (SPEC.md §2.5)."""
+    if size > EXPLICIT_RANGE_MAX_BYTES:
+        return (
+            f"Largest compressed tile ({size:,} bytes at {coord}) "
+            f"exceeds 64 MiB hard ceiling ({EXPLICIT_RANGE_MAX_BYTES:,} bytes)"
+        ), None
+    if size > RANGE_WARN_BYTES:
+        return None, (
+            f"Largest compressed tile ({size:,} bytes at {coord}) "
+            f"exceeds 16 MiB advisory threshold ({RANGE_WARN_BYTES:,} bytes)"
+        )
+    return None, None
+
+
+def _finish_v02(
+    archive_path: Path,
+    source: Any,
+    header: dict[str, Any],
+    metadata: dict[str, Any],
+    errors: list[str],
+    warnings_list: list[str],
+    *,
+    expected_input_rows: int | None,
+    max_exact_rowid_check: int,
+    max_tiles_to_scan: int | None,
+) -> ValidationResult:
+    """Run the v0.2 checks (SPEC.md §7) and collect the result."""
+
+    def whole(key: str) -> int | None:
+        return int(metadata[key]) if _is_strict_int(metadata.get(key)) else None
+
+    scan = V02Validator(
+        source,
+        header,
+        metadata,
+        errors,
+        warnings_list,
+        max_exact_rows=max_exact_rowid_check,
+        max_tiles=max_tiles_to_scan,
+    ).run()
+    size_error, size_warning = _check_piece_size(scan.max_piece_bytes, scan.max_piece_coord)
+    if size_error:
+        errors.append(size_error)
+    if size_warning:
+        warnings_list.append(size_warning)
+    total, dropped = whole("total_rows"), whole("dropped_rows")
+    if expected_input_rows is not None and total is not None and dropped is not None:
+        if total + dropped != int(expected_input_rows):
+            errors.append(
+                f"total_rows ({total}) + dropped_rows ({dropped}) != expected_input_rows ({expected_input_rows})"
+            )
+    return ValidationResult(
+        path=str(archive_path),
+        ok=(len(errors) == 0),
+        is_legacy=False,
+        spec_version=str(metadata["version"]),
+        tile_count=scan.tile_count,
+        total_rows=scan.total_rows,
+        declared_total_rows=total,
+        dropped_rows=dropped,
+        actual_max_zoom=scan.actual_max_zoom,
+        header_max_zoom=int(header.get("max_zoom", 0)),
+        observed_max_tile_rows=scan.observed_max_tile_rows,
+        declared_max_tile_rows=whole("max_tile_rows"),
+        max_compressed_tile_bytes=scan.max_piece_bytes,
+        max_compressed_tile_coord=scan.max_piece_coord,
+        warnings=warnings_list,
+        errors=errors,
+    )
+
+
 def validate_file(
     path: str | os.PathLike[str],
     *,
@@ -97,7 +170,7 @@ def validate_file(
     max_exact_rowid_check: int = 20_000_000,
     max_tiles_to_scan: int | None = None,
 ) -> ValidationResult:
-    """Validate an `.arrowtiles` file against SPEC.md v0.1 (or v0.0 compatibility rules)."""
+    """Validate an `.arrowtiles` file against SPEC.md v0.1 or draft v0.2 (or v0.0 compatibility rules)."""
     archive_path = Path(path)
     errors: list[str] = []
     warnings_list: list[str] = []
@@ -219,6 +292,7 @@ def validate_file(
             ver = metadata.get("version")
             is_legacy = False
             spec_version: str | None = None
+            is_v02 = False
 
             if fmt is None and ver is None:
                 is_legacy = True
@@ -246,11 +320,13 @@ def validate_file(
                         minor = int(parts[1])
                         if major != 0:
                             errors.append(
-                                f"Unsupported ArrowTiles major version {ver!r} (validator supports 0.x up to '0.1')"
+                                f"Unsupported ArrowTiles major version {ver!r} (validator supports 0.x up to '0.2')"
                             )
-                        elif minor > 1:
+                        elif minor == 2:
+                            is_v02 = True
+                        elif minor > 2:
                             errors.append(
-                                f"Unsupported ArrowTiles minor version {ver!r} (validator supports up to '0.1')"
+                                f"Unsupported ArrowTiles minor version {ver!r} (validator supports up to '0.2')"
                             )
 
             declared_total_rows: int | None = None
@@ -263,9 +339,10 @@ def validate_file(
 
             if not is_legacy:
                 tiling_val = metadata.get("tiling")
-                if tiling_val is not None and tiling_val != "quadtree-2d":
+                tilings = ("quadtree-2d", "rows") if is_v02 else ("quadtree-2d",)
+                if tiling_val not in tilings and (tiling_val is not None or (is_v02 and "tiling" in metadata)):
                     errors.append(
-                        f"Unsupported metadata.tiling {tiling_val!r} (v0.1 validator supports 'quadtree-2d')"
+                        f"Unsupported metadata.tiling {tiling_val!r} (v{ver} supports {', '.join(map(repr, tilings))})"
                     )
 
                 req_features = metadata.get("required_features")
@@ -276,14 +353,31 @@ def validate_file(
                         errors.append(
                             f"Invalid metadata.required_features {req_features!r} (expected list of strings)"
                         )
-                    elif len(req_features) > 0:
+                    elif is_v02 and (unknown := [f for f in req_features if f != "lanes"]):
                         errors.append(
-                            f"Unsupported metadata.required_features {req_features!r} (v0.1 validator supports none)"
+                            f"Unsupported metadata.required_features {unknown!r} (v0.2 supports 'lanes')"
+                        )
+                    elif is_v02 and "lanes" not in req_features:
+                        errors.append("metadata.required_features must contain 'lanes' in v0.2")
+                    elif not is_v02 and len(req_features) > 0:
+                        errors.append(
+                            f"Unsupported metadata.required_features {req_features!r} (v0.1 supports none)"
                         )
 
-                for req_key in REQUIRED_V01_METADATA_KEYS:
+                required_keys: tuple[str, ...] = REQUIRED_V01_METADATA_KEYS
+                if is_v02 and tiling_val == "rows":
+                    required_keys = (*REQUIRED_V02_KEYS, "block_rows")
+                    for map_key in MAP_ONLY_KEYS:
+                        if map_key in metadata:
+                            errors.append(f"metadata.{map_key} must not be present in a table without a map")
+                    block_rows = metadata.get("block_rows")
+                    if "block_rows" in metadata and (not _is_strict_int(block_rows) or block_rows < 1):
+                        errors.append(f"metadata.block_rows must be an integer >= 1, got {block_rows!r}")
+                elif is_v02:
+                    required_keys = (*REQUIRED_V02_KEYS, *MAP_ONLY_KEYS)
+                for req_key in required_keys:
                     if req_key not in metadata:
-                        errors.append(f"Missing required v0.1 metadata key '{req_key}'")
+                        errors.append(f"Missing required v{ver} metadata key '{req_key}'")
 
                 bounds = metadata.get("bounds")
                 if isinstance(bounds, dict):
@@ -422,6 +516,19 @@ def validate_file(
                             errors.append(f"stats['{col_name}'].type {st_type!r} invalid")
                 elif "stats" in metadata:
                     errors.append("metadata.stats must be a JSON object")
+
+            if is_v02:
+                return _finish_v02(
+                    archive_path,
+                    source,
+                    header,
+                    metadata,
+                    errors,
+                    warnings_list,
+                    expected_input_rows=expected_input_rows,
+                    max_exact_rowid_check=max_exact_rowid_check,
+                    max_tiles_to_scan=max_tiles_to_scan,
+                )
 
             # 3. Shared Arrow Schema Checks
             schema: pa.Schema | None = None
@@ -685,20 +792,11 @@ def validate_file(
                     errors.append(f"Corrupt PMTiles tile directory: {exc}")
 
             # 5. Cross-tile & Header Post-Checks
-            if max_compressed_tile_bytes > EXPLICIT_RANGE_MAX_BYTES:
-                msg = (
-                    f"Largest compressed tile ({max_compressed_tile_bytes:,} bytes at {max_compressed_tile_coord}) "
-                    f"exceeds 64 MiB hard ceiling ({EXPLICIT_RANGE_MAX_BYTES:,} bytes)"
-                )
-                if is_legacy:
-                    warnings_list.append(msg)
-                else:
-                    errors.append(msg)
-            elif max_compressed_tile_bytes > RANGE_WARN_BYTES:
-                warnings_list.append(
-                    f"Largest compressed tile ({max_compressed_tile_bytes:,} bytes at {max_compressed_tile_coord}) "
-                    f"exceeds 16 MiB advisory threshold ({RANGE_WARN_BYTES:,} bytes)"
-                )
+            size_error, size_warning = _check_piece_size(max_compressed_tile_bytes, max_compressed_tile_coord)
+            if size_error:
+                (warnings_list if is_legacy else errors).append(size_error)
+            if size_warning:
+                warnings_list.append(size_warning)
 
             if max_tiles_to_scan is None:
                 if tile_count == 0:

@@ -30,15 +30,17 @@ arrowtiles/
 ├── __init__.py              # Public Python API exports (`build_generic`, `build_gaia`, `ArrowTilesReader`, `validate_file`, ...)
 ├── __main__.py              # CLI entry point (`arrowtiles build | validate | inspect`)
 ├── builder.py               # DuckDB SQL preflight, Pass 1/2 orchestration & `--resume` manifest
-├── reader.py                # Reference `.arrowtiles` v0.1 reader (`header`, `metadata`, `schema`, `list_tiles`, `read_tile`, `iter_tiles`)
-├── validator.py             # Full SPEC v0.1 archive validator (`validate_file` -> `ValidationResult`)
+├── reader.py                # Reference reader for v0.1 and draft v0.2 (`list_tiles`, `read_tile`, `iter_tiles`, `read_block`, `read_area`, `read_groups`)
+├── _pieces.py               # Directory lookup, v0.2 lanes and the cell rule (SPEC §7)
+├── validator.py             # SPEC archive validator (`validate_file` -> `ValidationResult`)
+├── _validate_v02.py         # Draft v0.2 checks, called by `validator.py`
 └── _zstd.py                 # Zstandard decompression helper (Python 3.14+ stdlib compression.zstd + PyArrow fallback)
 arrowtiles-engine/
 ├── Cargo.toml               # `arrowtiles_core` PyO3 cdylib (`arrow`, `parquet`, `pmtiles`, `fast_hilbert`, `rayon`, `zstd`)
 ├── src/lib.rs               # Tile compression + PMTiles archive writer
 └── src/regions.rs           # Region-by-region build: scatter, top tiles, region tiles, repeated rows
 docs/
-├── SPEC.md                  # Canonical `.arrowtiles` v0.1 wire-format specification
+├── SPEC.md                  # Canonical wire-format specification (v0.1; §7 is the v0.2 draft)
 ├── BENCHMARK_parquet_vs_arrowtiles.md  # HTTP Range & browser decode benchmarks vs. GeoParquet/Parquet
 └── PROGRESS_2026-11.md      # Chronological engineering ledger
 scripts/
@@ -52,7 +54,8 @@ tests/                       # Pytest unit, determinism, completeness & spec-gat
 ## 4. Wire-Format, Determinism & Security Invariants (`docs/SPEC.md`)
 
 1. **Forward/Backward Version & Feature Gates (`SPEC.md` §1 & §6.4):**
-   - While `major == 0`, readers and validators **must** reject `minor > 1` (`"0.1"` accepted; `"0.2"` rejected).
+   - While `major == 0`, readers and validators **must** reject any `minor` above the highest they implement. Python reader and validator: `"0.2"` (draft, SPEC §7) accepted, `"0.3"` rejected. The builder writes `"0.1"`, and deepgraph rejects `"0.2"` until its loader supports it.
+   - v0.2 counts, sums and cells **must** be computed from the stored values, never the source values (SPEC §7.3).
    - `"tiling"` defaults to `"quadtree-2d"` when omitted; unknown tiling identifiers **must** be rejected.
    - `"required_features"` (`string[]`, `[]` or omitted in `v0.1`) **must** reject non-array values or any unrecognized feature string.
    - Archives lacking both `"format"` and `"version"` open in `v0.0` legacy compatibility mode with a clear warning.

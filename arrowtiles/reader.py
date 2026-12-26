@@ -1,4 +1,4 @@
-"""ArrowTiles v0.1 reference Python reader (with v0.0 legacy compatibility warning)."""
+"""ArrowTiles reference Python reader for v0.1 and draft v0.2 (with v0.0 legacy compatibility warning)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 from pmtiles.reader import Reader, all_tiles
+from pmtiles.tile import tileid_to_zxy, zxy_to_tileid
 
+from arrowtiles._pieces import LANE_STEP, Lane, PieceIndex, column_lanes, parse_lanes
 from arrowtiles._zstd import zstd_decompress
 
 
-MAX_SUPPORTED_V0_MINOR = 1
-SUPPORTED_REQUIRED_FEATURES: frozenset[str] = frozenset()
+MAX_SUPPORTED_V0_MINOR = 2
+# Per 0.x minor version: the tilings and features a file may ask for.
+SUPPORTED_TILINGS: dict[int, tuple[str, ...]] = {2: ("quadtree-2d", "rows")}
+SUPPORTED_REQUIRED_FEATURES: dict[int, frozenset[str]] = {2: frozenset({"lanes"})}
 
 
 def check_spec_version(metadata: dict[str, Any], path_label: str = "<archive>") -> tuple[bool, str | None]:
@@ -65,9 +69,12 @@ def check_spec_version(metadata: dict[str, Any], path_label: str = "<archive>") 
         )
 
     tiling = metadata.get("tiling")
-    if tiling is not None and tiling != "quadtree-2d":
+    tilings = SUPPORTED_TILINGS.get(minor, ("quadtree-2d",))
+    if tiling is None and minor >= 2:
+        raise ValueError(f"Missing ArrowTiles tiling in '{path_label}' (required since v0.2)")
+    if tiling is not None and tiling not in tilings:
         raise ValueError(
-            f"Unsupported ArrowTiles tiling {tiling!r} in '{path_label}' (reader supports 'quadtree-2d')"
+            f"Unsupported ArrowTiles tiling {tiling!r} in '{path_label}' (reader supports {', '.join(map(repr, tilings))})"
         )
 
     req_features = metadata.get("required_features")
@@ -76,11 +83,14 @@ def check_spec_version(metadata: dict[str, Any], path_label: str = "<archive>") 
             raise ValueError(
                 f"Invalid ArrowTiles required_features {req_features!r} in '{path_label}' (expected list of strings)"
             )
-        unknown = [f for f in req_features if f not in SUPPORTED_REQUIRED_FEATURES]
+        supported = SUPPORTED_REQUIRED_FEATURES.get(minor, frozenset())
+        unknown = [f for f in req_features if f not in supported]
         if unknown:
             raise ValueError(
-                f"Unsupported ArrowTiles required_features {unknown!r} in '{path_label}' (v0.1 reader supports none)"
+                f"Unsupported ArrowTiles required_features {unknown!r} in '{path_label}' (v{ver} supports {sorted(supported) or 'none'})"
             )
+    if minor >= 2 and "lanes" not in (req_features or []):
+        raise ValueError(f"ArrowTiles {ver!r} archive '{path_label}' must list 'lanes' in required_features")
 
     return False, ver
 
@@ -107,11 +117,23 @@ class ArrowTilesReader:
             self._metadata: dict[str, Any] = raw_meta
             self.is_legacy, self.version = check_spec_version(self._metadata, str(self.path))
 
-            b64_schema = self._metadata.get("arrow_schema")
-            if not b64_schema or not isinstance(b64_schema, str):
-                raise ValueError(f"Missing 'arrow_schema' in metadata of '{self.path}'")
-            self._schema_bytes = base64.b64decode(b64_schema)
-            self._schema = ipc.RecordBatchStreamReader(self._schema_bytes).schema
+            self._index = PieceIndex(self._source, self._header)
+            self._lanes: list[Lane] = []
+            self._column_lanes: dict[str, Lane] = {}
+            if "lanes" in (self._metadata.get("required_features") or []):
+                self._lanes = parse_lanes(self._metadata)
+                self._column_lanes = column_lanes(self._lanes)
+                if not self._column_lanes:
+                    raise ValueError(f"Archive '{self.path}' has no column lane")
+                self._schema = pa.schema(
+                    [field for lane in self._lanes if lane.kind == "columns" for field in lane.schema]
+                )
+            else:
+                b64_schema = self._metadata.get("arrow_schema")
+                if not b64_schema or not isinstance(b64_schema, str):
+                    raise ValueError(f"Missing 'arrow_schema' in metadata of '{self.path}'")
+                self._schema_bytes = base64.b64decode(b64_schema)
+                self._schema = ipc.RecordBatchStreamReader(self._schema_bytes).schema
         except Exception:
             if self._mmap is not None and not self._mmap.closed:
                 self._mmap.close()
@@ -140,8 +162,63 @@ class ArrowTilesReader:
     def schema(self) -> pa.Schema:
         return self._schema
 
+    @property
+    def has_map(self) -> bool:
+        """`False` for a v0.2 table without a map, which is read by block instead of by tile."""
+        return self._metadata.get("tiling") != "rows"
+
+    def _require_map(self, has_map: bool) -> None:
+        if self.has_map != has_map:
+            raise ValueError(
+                f"'{self.path}' has no map: use block_count() and read_block()"
+                if has_map
+                else f"'{self.path}' has a map: use list_tiles() and read_tile()"
+            )
+
+    def _tile_ids(self) -> Iterator[int]:
+        """Ids of all tiles (or blocks) with rows, read from the directory alone."""
+        first = next((lane.index for lane in self._lanes if lane.kind == "columns"), 0)
+        start = first * LANE_STEP
+        stop = start + LANE_STEP if self._lanes else None
+        return (piece_id - start for piece_id, _offset, _length in self._index.entries(start, stop))
+
     def list_tiles(self) -> list[tuple[int, int, int]]:
-        return [tuple(zxy) for zxy, _raw in all_tiles(self._source)]  # type: ignore[misc]
+        """All `(z, x, y)` with rows. Reads only the directory, not the tiles."""
+        self._require_map(True)
+        return [tuple(tileid_to_zxy(tile_id)) for tile_id in self._tile_ids()]  # type: ignore[misc]
+
+    def _decode_piece(self, lane: Lane, raw: bytes) -> pa.Table:
+        return ipc.open_stream(lane.schema_bytes + zstd_decompress(raw)).read_all()
+
+    def _read_lanes(self, tile_id: int, columns: list[str] | None) -> pa.Table | None:
+        """Join the pieces of one tile. Only the lanes that hold `columns` are read."""
+        names = self._schema.names if columns is None else columns
+        parts: dict[int, pa.Table] = {}
+        for name in names:
+            lane = self._column_lanes[name]
+            if lane.index not in parts:
+                raw = self._index.get(lane.piece_id(tile_id))
+                if raw is None:
+                    if parts:
+                        raise ValueError(f"Tile id {tile_id} has no piece in lane '{lane.name}' of '{self.path}'")
+                    return None
+                parts[lane.index] = self._decode_piece(lane, raw)
+        if len({part.num_rows for part in parts.values()}) > 1:
+            raise ValueError(f"The pieces of tile id {tile_id} in '{self.path}' have different numbers of rows")
+        return pa.table(
+            [parts[self._column_lanes[name].index][name] for name in names],
+            schema=pa.schema([self._schema.field(name) for name in names]),
+        )
+
+    def _check_columns(self, columns: list[str] | None) -> list[str] | None:
+        if columns is None:
+            return None
+        if not columns:
+            raise ValueError("columns must name at least one column")
+        unknown = [c for c in columns if c not in self._schema.names]
+        if unknown:
+            raise ValueError(f"Unknown column(s) {unknown!r} in '{self.path}'")
+        return list(dict.fromkeys(columns))
 
     def _decode_table_payload(
         self,
@@ -155,7 +232,20 @@ class ArrowTilesReader:
     ) -> pa.Table:
         decompressed = zstd_decompress(raw_tile)
         table = ipc.open_stream(self._schema_bytes + decompressed).read_all()
+        return self._finish_table(
+            table, z, x, y, decode_coords=decode_coords, decode_categories=decode_categories
+        )
 
+    def _finish_table(
+        self,
+        table: pa.Table,
+        z: int,
+        x: int,
+        y: int,
+        *,
+        decode_coords: bool,
+        decode_categories: bool,
+    ) -> pa.Table:
         if decode_categories:
             stats = self._metadata.get("stats")
             if isinstance(stats, dict):
@@ -216,15 +306,31 @@ class ArrowTilesReader:
         x: int,
         y: int,
         *,
+        columns: list[str] | None = None,
         decode_coords: bool = True,
         decode_categories: bool = False,
     ) -> pa.Table | None:
-        """Read and decode a single `(z, x, y)` tile, or return `None` if empty."""
-        raw_tile = self._reader.get(int(z), int(x), int(y))
-        if raw_tile is None:
-            return None
-        return self._decode_table_payload(
-            raw_tile,
+        """Read and decode a single `(z, x, y)` tile, or return `None` if empty.
+
+        With `columns`, a v0.2 archive reads only those columns. Decoded coordinates are added when
+        `x_u16` and `y_u16` are among the columns read.
+        """
+        self._require_map(True)
+        wanted = self._check_columns(columns)
+        tile_id = zxy_to_tileid(int(z), int(x), int(y))
+        if self._lanes:
+            table = self._read_lanes(tile_id, wanted)
+            if table is None:
+                return None
+        else:
+            raw_tile = self._index.get(tile_id)
+            if raw_tile is None:
+                return None
+            table = ipc.open_stream(self._schema_bytes + zstd_decompress(raw_tile)).read_all()
+            if wanted is not None:
+                table = table.select(wanted)
+        return self._finish_table(
+            table,
             int(z),
             int(x),
             int(y),
@@ -239,6 +345,13 @@ class ArrowTilesReader:
         decode_categories: bool = False,
     ) -> Iterator[tuple[tuple[int, int, int], pa.Table]]:
         """Stream all non-empty tiles in PMTiles Hilbert order."""
+        self._require_map(True)
+        if self._lanes:
+            for zxy in self.list_tiles():
+                table = self.read_tile(*zxy, decode_coords=decode_coords, decode_categories=decode_categories)
+                if table is not None:
+                    yield zxy, table
+            return
         for (z, x, y), raw_tile in all_tiles(self._source):
             yield (
                 (int(z), int(x), int(y)),
@@ -251,3 +364,57 @@ class ArrowTilesReader:
                     decode_categories=decode_categories,
                 ),
             )
+
+    def block_count(self) -> int:
+        """Number of blocks of a table without a map (SPEC.md §7.4)."""
+        self._require_map(False)
+        return sum(1 for _ in self._tile_ids())
+
+    def read_block(
+        self, block: int, *, columns: list[str] | None = None, decode_categories: bool = False
+    ) -> pa.Table | None:
+        """Read one block of a table without a map, or return `None` past the last block."""
+        self._require_map(False)
+        if not 0 <= int(block) < LANE_STEP:
+            return None
+        table = self._read_lanes(int(block), self._check_columns(columns))
+        if table is None:
+            return None
+        return self._finish_table(table, 0, 0, 0, decode_coords=False, decode_categories=decode_categories)
+
+    def read_area(self, z: int, x: int, y: int, *, grid: int = 0) -> pa.Table | None:
+        """Counts and sums of all rows in a tile's area (SPEC.md §7.5).
+
+        Columns are `range` (split grids only), `cell` and `n`, then `<sum name>.sum`, `.n` and
+        `.weight` where stored. Returns `None` for a tile that has no deeper tiles.
+        """
+        area = self._metadata.get("area") if self._lanes else None
+        if not isinstance(area, dict):
+            raise ValueError(f"'{self.path}' has no stored sums")
+        spec = area["grids"][grid]
+        tile_id = zxy_to_tileid(int(z), int(x), int(y))
+        lane = self._lanes[spec["lane"]]
+        raw = self._index.get(lane.piece_id(tile_id))
+        if raw is None:
+            return None
+        table = self._decode_piece(lane, raw)
+        for item in spec.get("sums", []):
+            lane = self._lanes[item["lane"]]
+            raw = self._index.get(lane.piece_id(tile_id))
+            part = None if raw is None else self._decode_piece(lane, raw)
+            if part is None or part.num_rows != table.num_rows:
+                raise ValueError(f"Lane '{lane.name}' of '{self.path}' does not match its grid at {z}/{x}/{y}")
+            for name in part.schema.names:
+                table = table.append_column(f"{item['name']}.{name}", part[name])
+        return table
+
+    def read_groups(self, column: str) -> pa.Table:
+        """Rows of each group in each tile: `tile`, `code`, `n` (SPEC.md §7.6)."""
+        groups = self._metadata.get("groups") if self._lanes else None
+        if not isinstance(groups, dict) or column not in groups:
+            raise ValueError(f"'{self.path}' has no group counts for {column!r}")
+        lane = self._lanes[groups[column]["lane"]]
+        raw = self._index.get(lane.piece_id(0))
+        if raw is None:
+            raise ValueError(f"Lane '{lane.name}' of '{self.path}' is empty")
+        return self._decode_piece(lane, raw)
