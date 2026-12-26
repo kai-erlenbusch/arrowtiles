@@ -344,6 +344,7 @@ BROKEN = {
     "wrong count": (lambda a: _edit(a, "area.0", "n", _plus_one), "wrong count, place or order"),
     "wrong cell": (_source_places, "wrong count, place or order"),
     "wrong range": (lambda a: a.metadata["area"]["grids"][1]["split"].update(step=1), "wrong count, place or order"),
+    "step too small": (lambda a: a.metadata["area"]["grids"][1]["split"].update(step=0.0005), "does not fit in an Int16"),
     "wrong sum": (lambda a: _edit(a, "area.0.temp", "sum", _plus_one), "'temp' is wrong"),
     "wrong count of values": (lambda a: _edit(a, "area.0.temp", "n", _plus_one), "'temp' is wrong"),
     "wrong weight": (
@@ -394,6 +395,46 @@ def test_version_gates(full: Archive, v01_path: Path, tmp_path: Path) -> None:
     refuse("must list 'lanes'", required_features=[])
     refuse("tiling", tiling=None)
     refuse("octree", required_features=["lanes", "octree"])
+
+
+def test_step_too_small_is_found_without_reading_rows(full: Archive, tmp_path: Path) -> None:
+    """Very large archives skip the row checks, so the stats must show it. 21 / 0.0005 is above 32,767."""
+    for step, fits in ((0.001, True), (0.0005, False), (1e-320, False)):
+        archive = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+        archive.lanes, archive.pieces = full.lanes, full.pieces
+        archive.metadata["area"]["grids"][1]["split"]["step"] = step
+        result = validate_file(archive.write(tmp_path / "step.arrowtiles"), max_exact_rowid_check=100)
+        assert any("not recomputed" in w for w in result.warnings)
+        assert result.ok is fits
+        assert fits or all("does not fit in an Int16" in e for e in result.errors)
+
+
+def test_identical_pieces_stored_once(full: Archive, tmp_path: Path) -> None:
+    """The Rust `pmtiles` crate stores equal pieces once: entries point back in the file or cover several ids."""
+    archive = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    archive.lanes, archive.pieces = copy.deepcopy(full.lanes), dict(full.pieces)
+    mag = archive.index("mag")
+    tiles = [k % LANE_STEP for k in full.pieces if k // LANE_STEP == mag]
+    same = pa.schema([("same", pa.float32())])
+    copied = pa.schema([("copied", pa.float32())])
+    same_lane, copied_lane = archive.lane("same", "columns", same), archive.lane("copied", "columns", copied)
+    for t in tiles:
+        values = full.pieces[mag * LANE_STEP + t].column(0)
+        archive.put(same_lane, t, pa.record_batch([pa.array([1.0] * len(values), pa.float32())], schema=same))
+        archive.put(copied_lane, t, pa.record_batch([values], schema=copied))
+    plain = archive.write(tmp_path / "plain.arrowtiles")
+    shared = archive.write(tmp_path / "shared.arrowtiles", share=True)
+    assert shared.stat().st_size < plain.stat().st_size
+    assert validate_file(plain).ok and validate_file(shared).ok
+    with ArrowTilesReader(plain) as a, ArrowTilesReader(shared) as b:
+        header = b.header()
+        assert header["tile_contents_count"] < header["tile_entries_count"] < header["addressed_tiles_count"]
+        assert a.list_tiles() == b.list_tiles()
+        for t in a.list_tiles():
+            assert a.read_tile(*t).equals(b.read_tile(*t))
+            for grid in range(2):
+                assert a.read_area(*t, grid=grid) == b.read_area(*t, grid=grid)
+        assert a.read_groups("model").equals(b.read_groups("model"))
 
 
 def test_partial_and_large_scans(v02_path: Path) -> None:

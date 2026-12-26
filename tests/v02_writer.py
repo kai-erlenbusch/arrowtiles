@@ -104,14 +104,22 @@ class Archive:
     def index(self, name: str) -> int:
         return next(i for i, lane in enumerate(self.lanes) if lane["name"] == name)
 
-    def write(self, path: Path) -> Path:
+    def write(self, path: Path, *, share: bool = False) -> Path:
+        """`share`: store identical pieces once, as the Rust `pmtiles` crate does."""
         meta = {**self.metadata, "lanes": self.lanes}
-        entries, body = [], bytearray()
+        entries, body, stored = [], bytearray(), {}
         for piece_id in sorted(self.pieces):
             piece = self.pieces[piece_id]
             raw = piece if isinstance(piece, bytes) else zstd_frame(piece.serialize().to_pybytes() + IPC_EOS)
-            entries.append(Entry(piece_id, len(body), len(raw), 1))
-            body += raw
+            at = stored.get(raw) if share else None
+            if at is None:
+                at = stored[raw] = len(body)
+                body += raw
+            last = entries[-1] if entries else None
+            if share and last and last.offset == at and last.tile_id + last.run_length == piece_id:
+                last.run_length += 1
+            else:
+                entries.append(Entry(piece_id, at, len(raw), 1))
         root, leaves = serialize_directory(entries), b""
         if len(root) > self.max_root:  # one level of leaf directories
             roots = []
@@ -133,9 +141,9 @@ class Archive:
             "leaf_directory_length": len(leaves),
             "tile_data_offset": at_leaves + len(leaves),
             "tile_data_length": len(body),
-            "addressed_tiles_count": len(entries),
+            "addressed_tiles_count": len(self.pieces),
             "tile_entries_count": len(entries),
-            "tile_contents_count": len(entries),
+            "tile_contents_count": len(stored),
             "clustered": True,
             "internal_compression": Compression.GZIP,
             "tile_compression": Compression.ZSTD,

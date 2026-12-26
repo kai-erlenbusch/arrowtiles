@@ -269,6 +269,22 @@ class V02Validator:
             self.sums_ok = False
         return ok
 
+    def _check_range_fits(self, split: dict[str, Any], label: str) -> None:
+        """`range` is Int16. The stats show this without reading rows, so it also holds for very large archives."""
+        stats = self.meta.get("stats")
+        stat = stats.get(split["column"]) if isinstance(stats, dict) else None
+        for end in ("min", "max"):
+            value = stat.get(end) if isinstance(stat, dict) else None
+            if not _is_num(value):
+                continue
+            place = float(value) / float(split["step"])
+            if not math.isfinite(place) or not -32768 <= math.floor(place) <= 32767:
+                self.errors.append(
+                    f"{label}.split: step {split['step']} is too small, the {end} of '{split['column']}' "
+                    f"({value}) does not fit in an Int16 range"
+                )
+                self.sums_ok = False
+
     def _check_area_metadata(self) -> list[int]:
         area = self.meta.get("area")
         if area is None:
@@ -298,8 +314,8 @@ class V02Validator:
                 if not isinstance(split, dict) or not _is_num(split.get("step")) or split["step"] <= 0:
                     self.errors.append(f"{label}.split needs a 'column' and a 'step' above 0")
                     self.sums_ok = False
-                else:
-                    self._number_column(split.get("column"), f"{label}.split")
+                elif self._number_column(split.get("column"), f"{label}.split"):
+                    self._check_range_fits(split, label)
                 want = {"range": ((pa.int16(),), True)} | want
             self._fields(self._lane_of(grid.get("lane"), "area", label), label, want)
             used.append(grid.get("lane"))

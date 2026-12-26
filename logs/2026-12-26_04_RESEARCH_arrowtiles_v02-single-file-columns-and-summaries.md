@@ -228,6 +228,19 @@ It agreed with the split, the sums over all rows and smoothing inside tiles, and
 
 **Checked with the new reader and validator:** 40 new tests, 137 in all. They include 25 random part-loaded views and 37 deliberately broken files, each reported with the right message. The Gaia sample (149,942 rows) and the LMSys sample (100,000 rows) were turned into 0.2 and are valid.
 
+## Antigravity's third review
+
+It approved section 7 of the spec for the next step and raised small points:
+
+| Its point | Result |
+| :-- | :-- |
+| Find a `split.step` that is too small without reading rows | **Done.** The validator now compares the column's `min` and `max` with the Int16 limits. Before, archives above 20 million rows passed |
+| Does the Rust `pmtiles` crate store identical pieces once? | **Yes** (0.23.0). Directory entries can then point back in the file or cover several ids. In the LMSys sample, 646 pieces have 595 different contents; in the Gaia sample, 3,904 have 3,861. It saves less than 0.5% of the bytes, but readers must not assume that pieces follow each other. The spec now says so, and a new test reads such a file |
+| Rebase onto the public 0.1.2 commit | To do after 0.1.2 is on `main`. Only `logs/README.md` conflicts |
+| Two spaces at the end of line 3 of the spec | Kept. They are Markdown line breaks; without them, Status and License run together on one line |
+
+140 tests pass, 3 of them new.
+
 ## Limits
 
 - **Filters.** Stored counts are exact for the whole table and for whole tiles, one column at a time. With a filter over several columns, the viewer must count rows. For LMSys it can load every row. For Gaia, a filtered view stays an estimate.

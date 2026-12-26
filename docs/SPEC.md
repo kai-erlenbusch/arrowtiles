@@ -133,6 +133,8 @@ A `v0.2` archive is still one PMTiles v3 file. It stores each column (or small g
 
 1. **Piece numbers.** The piece of tile `t` (PMTiles tile id) in lane `g` (position in `"lanes"`, from `0`) has the PMTiles id `g * 2^41 + t`. An archive has 1 to 2,048 lanes. In JavaScript, multiply by `2 ** 41`; bit shifts work on 32 bits only.
 2. **Order.** Pieces are written in ascending id order: lane by lane, and by tile inside a lane. Neighbouring tiles of one lane are then neighbours in the file, and readers **SHOULD** fetch them with one Range request of at most 8 MiB.
+   - Pieces with the same bytes **MAY** be stored once. Their directory entries then point to the same place, which can lie far back in the file or in another lane, or one entry covers several ids (`run_length` above `1`). Small summary pieces often repeat.
+   - Readers **MUST** take the offset and length of every piece from the directory, join requests by offset and not by id, and fetch a piece that lies far away on its own.
 3. **Payload.** Each piece follows §2 with its lane's `"schema"` in place of `"arrow_schema"`. The Zstd content checksum is **required**.
 4. **Names** are unique, for people to read. The meaning of a lane comes from its `"kind"`: `"columns"`, `"area"` (§7.5) or `"groups"` (§7.6).
 5. **Column lanes.**
@@ -178,7 +180,7 @@ For each tile, a grid of small cells with the number of rows in each cell and th
 
    The $\min$ matters. A row at $u = 65535$ lies exactly on the edge of its tile, and without it the row falls into the neighbouring tile's area.
 4. **Grid lane** (`"lane"` of a grid). One row per cell that is not empty, sorted by `range` (if any), then `cell`:
-   - `range: Int16` only with `"split"`: $\lfloor v / \text{step} \rfloor$ in `Float64`, where $v$ is the row's value in the split column. Missing values have a null `range`, sorted last. `"step"` is a number above `0`, large enough for every `range` to fit in `Int16`.
+   - `range: Int16` only with `"split"`: $\lfloor v / \text{step} \rfloor$ in `Float64`, where $v$ is the row's value in the split column. Missing values have a null `range`, sorted last. `"step"` is a number above `0`, large enough for every `range` to fit in `Int16`. Validators check this with the column's `min` and `max` in `"stats"`, which needs no rows.
    - `cell: UInt16`, not null.
    - `n: UInt32`, not null, at least `1`: rows in the cell.
 5. **Sum lanes** (`"lane"` of a sum). The same rows in the same order as the grid lane. The columns used must be numeric and stored in the archive. A value is *missing* if it is null, `NaN` or infinite.
