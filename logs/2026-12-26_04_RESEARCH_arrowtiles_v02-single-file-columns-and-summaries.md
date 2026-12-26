@@ -10,9 +10,9 @@ conversation_id: 475fe135-8f41-4759-abc6-a7d194872eea
 
 # File Format 0.2: Separate Columns and Summaries in One File
 
-Part 2 of Antigravity's work order of 26 December. These are tests with scratch scripts. The builder, the readers, `docs/SPEC.md` and deepgraph are unchanged.
+Part 2 of Antigravity's work order of 26 December. These are tests with scratch scripts. The builder and deepgraph are unchanged. The draft is now section 7 of `docs/SPEC.md` on the branch `spec/0.2`, with a reader and a validator.
 
-Antigravity reviewed the first version the same day. The draft below includes its corrections; see "After Antigravity's review".
+Antigravity reviewed this twice on the same day. Both reviews are answered below.
 
 ## Answer
 
@@ -20,7 +20,7 @@ All three ideas work, together, in one file.
 
 1. **Store each column separately.** The first LMSys view needs 2.1 MB instead of 42.3 MB, and the file does not grow.
 2. **A table without a map does not need made-up positions.** Store it as shuffled blocks of rows. The file is smaller and any first part of it is a fair sample.
-3. **Store counts and sums of the rows below each tile.** Group counts become exact, and Gaia's missing light and wrong averages are nearly gone. For the full Gaia file this adds about 0.7% with 9 sums of the rows below, and roughly twice that with sums of all rows, which I now recommend (see "Bright stars").
+3. **Store counts and sums of the rows below each tile.** Group counts become exact, and Gaia's missing light and wrong averages are nearly gone. For the full Gaia file this adds about 1% for light, colour and temperature.
 
 Recommendation: build 0.2 this way, after 0.1.2 and `deepgraph@0.2.0` are out.
 
@@ -118,48 +118,14 @@ These used my first version of the group counts, with every loaded tile at the s
 
 ## Draft of the format
 
-```json
-{
-  "version": "0.2",
-  "required_features": ["lanes"],
-  "tiling": "quadtree-2d",
-  "lane_step": "2199023255552",
-  "lanes": [
-    {"name": "place", "columns": ["x_u16", "y_u16"], "schema": "<Arrow schema>"},
-    {"name": "model", "columns": ["model"], "schema": "<Arrow schema>"},
-    {"name": "area.n", "columns": ["cell", "n"], "schema": "<Arrow schema>"},
-    {"name": "area.sum.teff_gspphot", "columns": ["sum", "n"], "schema": "<Arrow schema>"},
-    {"name": "area.sum.flux_g", "columns": ["range", "cell", "n", "sum"], "schema": "<Arrow schema>"},
-    {"name": "area.sum.flux_g*bp_rp", "columns": ["sum", "weight"], "schema": "<Arrow schema>"},
-    {"name": "groups.model", "columns": ["tile", "code", "n"], "schema": "<Arrow schema>"}
-  ],
-  "area": {
-    "cells": 32,
-    "sums": [
-      {"name": "teff_gspphot", "column": "teff_gspphot"},
-      {"name": "flux_g", "column": null, "weight": "10^(-0.4*phot_g_mean_mag)",
-       "ranges": {"column": "phot_g_mean_mag", "step": 2}},
-      {"name": "flux_g*bp_rp", "column": "bp_rp", "weight": "10^(-0.4*phot_g_mean_mag)"}
-    ]
-  },
-  "totals": {"model": {"<code>": "<rows>"}}
-}
-```
+The full text is section 7 of `docs/SPEC.md`. Changes since the draft that Antigravity reviewed:
 
-1. A tile's piece in lane `g` has the number `g * 2^41 + tile number`. All column pieces of a tile have the same rows in the same order, highest priority first, as `docs/SPEC.md` section 5 already requires.
-2. Each piece is one compressed Arrow batch with a checksum and the end marker, as in 0.1.2. My test files left the end marker out.
-3. The file is ordered by lane, then by tile.
-4. `"tiling": "rows"` means a table without a map. It has no `place` lane, and tile numbers are block numbers. Rows are shuffled with the SplitMix64 rule the builder already uses, not DuckDB's own `hash`, which can change between versions. Blocks are always loaded whole, so rows inside them may be sorted by group.
-5. `area` covers every row inside a tile's area, from all levels. The viewer subtracts the rows it has loaded. Only tiles with deeper tiles under them have it. A row's cell comes from its stored, rounded place. `cells` must be a power of 2, so that the grid splits into the four child tiles.
-   - `n` counts the rows that have a value. It is left out when no value is missing, because `area.n` then has the same number.
-   - `ranges` splits a sum by the value of a number column, in fixed steps. For Gaia light that is magnitude, in steps of 2. It works for any number column.
-   - A weighted sum also stores `weight`, the total weight of the rows that have a value.
-   - `groups.<column>` is one piece for the whole file, stored at tile number 0, with each tile's own rows per group.
-   - In `groups` and `totals`, an empty `code` means the value is missing.
-6. `totals` holds each group's whole-table count, so charts can draw before any tile arrives.
-7. `"layers"` in `docs/SPEC.md` section 6.4 (extra files beside the archive) should be removed. Lanes replace it and keep everything in one file.
-
-The test files used a simpler layout of the same metadata, and had no `totals`.
+- The numbers in `area` and `groups` point to lanes. The meaning of a lane no longer depends on its name.
+- A grid stores `range`, `cell` and `n` once, and all sums of that grid share them.
+- Weights are written as fields, not as text that a viewer would have to parse.
+- Whole-table counts per group are in `stats`, next to the category names. `totals` is gone.
+- The step of 2^41 between lanes is fixed by the spec, not written in each file.
+- The checksum in every piece is required.
 
 ## After Antigravity's review
 
@@ -236,6 +202,32 @@ This brings back the dust lanes. It costs about 180 MB instead of 84 MB for full
 
 Pictures: `logs/assets/2026-12-26_v02_bright_stars_full_sky.png`, `logs/assets/2026-12-26_v02_bright_stars_zoomed_in.png`, `logs/assets/2026-12-26_v02_bright_stars_tile_lines.png`.
 
+## Antigravity's second review
+
+It agreed with the split, the sums over all rows and smoothing inside tiles, and asked for four rules. I tested each one.
+
+| Its point | Result |
+| :-- | :-- |
+| Split colour by magnitude too | **Yes, a clear gain where it is dense.** See the table below |
+| One sum loses faint stars to 32-bit rounding | True on paper, but not visible: 64-bit sums gave the same colour error in all 5 views and on the full sky. A star that bright decides the colour of its cell anyway |
+| Fix the cell formula to 65535 | **Yes, with one change.** Its formula puts a row at exactly 65535 into the neighbouring tile: 269 of 16,375,266 rows in the Magellanic Cloud test. The totals stay right, but single areas are wrong. The spec uses whole numbers and keeps every row in its own tile: 0 rows wrong |
+| A rule for branches that stop early | **Yes.** Use the coarser cells there. Exact in every random part-loaded view tested. One addition: an area without a child tile can still hold rows of the tile above it |
+| Brighten once at the end, and share the pixel on a tile border | Agreed. This is for deepgraph, and the spec says to add light before any brightness curve |
+
+**Colour (bp_rp) of the drawn light, typical error in magnitudes (worst 1% in brackets):**
+
+| | Loaded only | Light split, colour in one sum | **Both in steps of 2 magnitudes** |
+| :-- | --: | --: | --: |
+| Large Magellanic Cloud, zoom 114 | 0.137 (0.300) | 0.007 (0.052) | **0.005 (0.027)** |
+| Small Magellanic Cloud, zoom 80 | 0.000 (0.194) | 0.000 (0.022) | **0.000 (0.007)** |
+| Baade's Window, zoom 36 | 0.236 (0.570) | 0.017 (0.064) | **0.005 (0.028)** |
+| Carina, zoom 36 | 0.110 (0.304) | 0.002 (0.023) | **0.002 (0.012)** |
+
+- **What stays:** the viewer turns the average bp_rp of hidden stars into a colour, instead of averaging the colours of single stars. With a test colour scale this shifts colours by up to 6 of 255 in the Large Magellanic Cloud, split or not.
+- **Size for full Gaia (estimates):** cells and counts 57 MB, light 118 MB, colour 119 MB, all split; temperature 63 MB, not split. Together about 360 MB, or 1% of the file. Colour in one sum would save about 90 MB.
+
+**Checked with the new reader and validator:** 40 new tests, 137 in all. They include 25 random part-loaded views and 37 deliberately broken files, each reported with the right message. The Gaia sample (149,942 rows) and the LMSys sample (100,000 rows) were turned into 0.2 and are valid.
+
 ## Limits
 
 - **Filters.** Stored counts are exact for the whole table and for whole tiles, one column at a time. With a filter over several columns, the viewer must count rows. For LMSys it can load every row. For Gaia, a filtered view stays an estimate.
@@ -244,22 +236,21 @@ Pictures: `logs/assets/2026-12-26_v02_bright_stars_full_sky.png`, `logs/assets/2
 ## Not tested
 
 - Drawing in deepgraph, and a real network. The connection was simulated.
-- Temperature and colour outside the Large Magellanic Cloud. Colour split by magnitude is not tested or measured at all.
-- Finer sums where some tiles stop early. The viewer would use the deepest tile that has sums.
+- Temperature outside the Large Magellanic Cloud.
 - The real full-Gaia sizes. They are estimates from the Large Magellanic Cloud.
 - Build time and memory in the Rust builder.
 - The official `pmtiles verify` tool. It is not installed here, and it may complain about lane numbers above the header's zoom level.
 
 ## Also found
 
-- `ArrowTilesReader.list_tiles()` reads every tile in the file, not only the index. On the 34 GB Gaia file it nearly filled the memory. This should be fixed in 0.1.3.
+- `ArrowTilesReader.list_tiles()` reads every tile in the file, not only the index. On the 34 GB Gaia file it nearly filled the memory. Fixed on the branch `spec/0.2` (0.18 s for 36,931 tiles). 0.1.2 still has it.
 - LMSys message texts, which the default build drops, would add about 242 MB as their own lane. Nothing is downloaded until a click, but a click would then load up to 3.6 MB. Smaller pieces of 500 rows are 7 to 86 kB each. This would let the Facets successor show the full message.
 
 ## Suggested order
 
-1. Write 0.2 into `docs/SPEC.md`, with the reader and validator.
+1. Write 0.2 into `docs/SPEC.md`, with the reader and validator. **Done** on the branch `spec/0.2`.
 2. Lanes in the builder, then in deepgraph's loader.
 3. Tables without a map.
-4. Counts and sums in the builder, then in deepgraph. Test colour split by magnitude before the full Gaia build.
+4. Counts and sums in the builder, then in deepgraph.
 
 Scripts: `logs/assets/v02_prototype/` (not in git, like the pictures).
