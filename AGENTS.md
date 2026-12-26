@@ -29,13 +29,14 @@ Engineering context, wire-format invariants, and verification commands for AI co
 arrowtiles/
 ├── __init__.py              # Public Python API exports (`build_generic`, `build_gaia`, `ArrowTilesReader`, `validate_file`, ...)
 ├── __main__.py              # CLI entry point (`arrowtiles build | validate | inspect`)
-├── builder.py               # Single-pass DuckDB SQL preflight, Pass 1/2 orchestration & SHA-256 `--resume` manifest
+├── builder.py               # DuckDB SQL preflight, Pass 1/2 orchestration & `--resume` manifest
 ├── reader.py                # Reference `.arrowtiles` v0.1 reader (`header`, `metadata`, `schema`, `list_tiles`, `read_tile`, `iter_tiles`)
 ├── validator.py             # Full SPEC v0.1 archive validator (`validate_file` -> `ValidationResult`)
 └── _zstd.py                 # Zstandard decompression helper (Python 3.14+ stdlib compression.zstd + PyArrow fallback)
 arrowtiles-engine/
 ├── Cargo.toml               # `arrowtiles_core` PyO3 cdylib (`arrow`, `parquet`, `pmtiles`, `fast_hilbert`, `rayon`, `zstd`)
-└── src/lib.rs               # Deterministic zero-atomic 2-stage `run_bucketer` + parallel Rayon Zstd PMTiles packer
+├── src/lib.rs               # Tile compression + PMTiles archive writer
+└── src/regions.rs           # Region-by-region build: scatter, top tiles, region tiles, repeated rows
 docs/
 ├── SPEC.md                  # Canonical `.arrowtiles` v0.1 wire-format specification
 ├── BENCHMARK_parquet_vs_arrowtiles.md  # HTTP Range & browser decode benchmarks vs. GeoParquet/Parquet
@@ -56,8 +57,10 @@ tests/                       # Pytest unit, determinism, completeness & spec-gat
    - `"required_features"` (`string[]`, `[]` or omitted in `v0.1`) **must** reject non-array values or any unrecognized feature string.
    - Archives lacking both `"format"` and `"version"` open in `v0.0` legacy compatibility mode with a clear warning.
 2. **Bit-Identical SHA-256 Reproducibility:**
-   - `run_bucketer` (`arrowtiles-engine/src/lib.rs`) uses a zero-atomic 2-stage pipeline: **Stage A** computes stateless `(ix_20, iy_20, h_20)` in parallel via Rayon; **Stage B** claims tile/sub-grid slots sequentially in strict `(priority_key, row_id ASC)` order.
-   - JSON metadata is serialized with `sort_keys=True`. Re-running a build (with or without `--resume` against a matching `arrowtiles-partitions-v2` SHA-256 manifest) **must** produce a byte-identical `.arrowtiles` output.
+   - The build (`arrowtiles-engine/src/regions.rs`) never sorts the whole input. In `(priority_key, row_id ASC)` order each row takes the first free place from zoom 0 down; because a place always goes to its best contender, rows may arrive in any order. The output **must not** depend on arrival order, region zoom, memory limit or thread count (`tests/test_region_build.py`).
+   - Rows count as repeated only if they are equal in **every source column** except the row id, stored or not. The engine finds look-alikes in the stored columns; `builder.py` compares those in the source (`_find_repeats`). Never decide from the stored columns alone.
+   - `flate2` is pinned in `Cargo.toml` only so the archive header compresses to the same bytes. Do not remove it.
+   - JSON metadata is serialized with `sort_keys=True`. Re-running a build (with or without `--resume` against a matching `arrowtiles-partitions-v3` SHA-256 manifest) **must** produce a byte-identical `.arrowtiles` output.
 3. **Out-of-Core, Column Pruning & SQL Safety Discipline:**
    - Never materialize multi-GB datasets into Python lists or NumPy/Pandas copies; stream Arrow `RecordBatchReader` batches between DuckDB and Rust (`arrow::ffi_stream`).
    - Generic builds omit unrequested `__index_level_<N>__` columns (`^__index_level_\d+__$`) and high-cardinality strings (`> max_categories`, recorded in `metadata.dropped_columns`), and downcast in-range `DOUBLE` (`Float64`) payload attributes (`|min|, |max| <= 3.4028234e38`) to `Float32` after `Float64` coordinate normalization and `Float64` `sort_col` ordering unless `--keep-float64` (`keep_float64=True`) is requested.
@@ -76,7 +79,7 @@ maturin develop --release
 # Install editable Python package + dev dependencies (`pytest`):
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]" --no-build-isolation
 
-# Run full pytest suite (53 tests, CPU-only):
+# Run full pytest suite (CPU-only):
 .\.venv\Scripts\python.exe -m pytest -v -rs -p no:cacheprovider
 
 # CLI smoke checks:

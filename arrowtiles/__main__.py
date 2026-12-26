@@ -14,6 +14,7 @@ from arrowtiles.builder import (
     DEFAULT_NOMINAL_MAX_ZOOM,
     DEFAULT_RANDOM_SEED,
     DEFAULT_TILE_CAPACITY,
+    REPEATED_ROWS_CHOICES,
     build_gaia,
     build_generic,
 )
@@ -44,6 +45,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             allow_oversize_leaves=args.allow_oversize_leaves,
             custom_config=args.config,
             resume=args.resume,
+            repeated_rows=args.repeated_rows,
             memory_limit=args.memory_limit,
             temp_dir=args.temp_dir,
             threads=args.threads,
@@ -76,6 +78,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             allow_oversize_leaves=args.allow_oversize_leaves,
             row_limit=args.row_limit,
             resume=args.resume,
+            repeated_rows=args.repeated_rows,
             memory_limit=args.memory_limit,
             temp_dir=args.temp_dir,
             threads=args.threads,
@@ -189,6 +192,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--row-limit", type=int, default=None, help="Optional deterministic row limit")
     p_build.add_argument("--config", default=None, help="Optional JSON view/custom metadata overrides")
     p_build.add_argument("--resume", action="store_true")
+    p_build.add_argument(
+        "--repeated-rows",
+        choices=REPEATED_ROWS_CHOICES,
+        default="warn",
+        help="Rows equal to another in every source column, stored or not: warn (default), drop, error or keep (no check)",
+    )
     p_build.add_argument("--memory-limit", default="40GB")
     p_build.add_argument("--temp-dir", default=None)
     p_build.add_argument("--threads", type=int, default=None)

@@ -13,7 +13,7 @@ An `.arrowtiles` file **MUST** be a spec-valid **PMTiles v3** archive (`bytes 0.
 | PMTiles v3 Header Field | Required Value | Notes |
 | :--- | :--- | :--- |
 | `TileType` (`byte 99`) | `0x00` (`Unknown`) | Custom columnar Arrow IPC payload profile. |
-| `TileCompression` (`byte 98`) | `0x04` (`Zstd`) | Every tile payload is a single Zstd frame. |
+| `TileCompression` (`byte 98`) | `0x04` (`Zstd`) | Every tile payload is a single Zstd frame. Writers **SHOULD** add the frame's 4-byte content checksum so that readers notice a damaged tile. |
 | `Clustered` (`byte 96`) | `0x01` (`true`) | Tiles written in strictly ascending PMTiles Hilbert `tile_id` order. |
 | `MinZoom` (`byte 100`) | `0` | Root overview level is always `0`. |
 | `MaxZoom` (`byte 101`) | `actual_max_z` ($0 \le z \le 20$) | Deepest non-empty zoom level actually written (including any leaf spill levels above `nominal_max_zoom`). |
@@ -55,6 +55,8 @@ Optional feature negotiation key:
    - `x_u16: UInt16` = $\text{round}((x_{\text{norm}} N_z - t_x) \cdot 65535)$
    - `y_u16: UInt16` = $\text{round}((y_{\text{norm}} N_z - t_y) \cdot 65535)$
    - `z: UInt8` = $z$
+
+   Writers **SHOULD** place `row_id`, `x_u16`, `y_u16`, `z` first, in that order. Readers **MUST** find columns by name, not by position.
 4. **Coordinate Decoding:**
    $$\hat{x}_{\text{norm}} = \frac{t_x + x_{\text{u16}} / 65535.0}{2^z}, \qquad \hat{y}_{\text{norm}} = \frac{t_y + y_{\text{u16}} / 65535.0}{2^z}$$
    $$\hat{x} = \text{min\_x} + \hat{x}_{\text{norm}} \cdot \text{span\_x}, \qquad \hat{y} = \text{max\_y} - \hat{y}_{\text{norm}} \cdot \text{span\_y}$$
@@ -68,7 +70,7 @@ Optional feature negotiation key:
    - If a source identifier column is specified (`--id-col`), it **MUST** be unique and non-null `UInt64` (or lossless non-negative integer cast to `UInt64`).
    - For Parquet file/glob inputs without `--id-col`, the writer sorts resolved file paths lexicographically, computes contiguous per-file row offsets `file_base_offset` from Parquet metadata, and assigns `row_id = file_base_offset + file_row_number` (`0 .. input_rows - 1`).
    - Custom SQL query callers (`build(input_query=...)`) **MUST** supply an explicit deterministic `id_col`.
-2. **Completeness, Non-Finite Coordinates & Dropped Columns:** Rows where source `x` or `y` is `NULL`, `NaN`, or `±Infinity` **MUST** be excluded and counted in metadata `"dropped_rows"` ($\ge 0$). Every remaining valid row (`"total_rows"`, $\ge 0$) **MUST** appear in **exactly one** tile:
+2. **Completeness, Non-Finite Coordinates & Dropped Columns:** Rows where source `x` or `y` is `NULL`, `NaN`, or `±Infinity` **MUST** be excluded and counted in metadata `"dropped_rows"` ($\ge 0$). A builder **MAY** also drop rows equal to another row in every source column except the row id, keeping the lowest `row_id` and counting the rest in `"dropped_rows"`. Source columns that are not stored in the archive count too: rows that differ in any of them **MUST NOT** be dropped. Every remaining valid row (`"total_rows"`, $\ge 0$) **MUST** appear in **exactly one** tile:
    $$\sum_{t \in \text{tiles}} \text{num\_rows}(t) = \text{total\_rows}, \qquad \text{total\_rows} + \text{dropped\_rows} = \text{input\_rows}.$$
    Writers that automatically omit unrequested columns (such as high-cardinality string columns with `distinct > max_categories` or framework index artifact columns matching `__index_level_<N>__`) **MUST** record their names in metadata `"dropped_columns": ["...", ...]` (`[]` when none were dropped).
 

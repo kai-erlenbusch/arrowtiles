@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
 import math
 import multiprocessing
 import os
 import re
-import shutil
 import struct
 import tempfile
 import time
@@ -19,7 +17,6 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.cffi as pc
-from tqdm import tqdm
 
 SPEC_FORMAT = "arrowtiles"
 SPEC_VERSION = "0.1"
@@ -212,6 +209,81 @@ def _compute_files_fingerprint(sorted_paths: list[str]) -> list[dict[str, Any]]:
     return out
 
 
+REPEATED_ROWS_CHOICES = ("warn", "drop", "error", "keep")
+_WORK_DIR_NAME = "arrowtiles_partitions"
+_MANIFEST_FORMAT = "arrowtiles-partitions-v3"
+REGION_TARGET_ROWS = 2_000_000
+_WORK_FILE_RE = re.compile(
+    r"^(region_\d+_\d+\.(keys|rows)|tiles\.bin|(lookalikes|repeats)\.arrow|manifest\.json(\.tmp)?)$"
+)
+_MEMORY_UNITS = {"B": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+def _clear_work_dir(work_dir: str) -> None:
+    """Remove files made by an earlier build. Anything else in the folder is left alone."""
+    if not os.path.isdir(work_dir):
+        return
+    for name in os.listdir(work_dir):
+        if _WORK_FILE_RE.match(name):
+            os.remove(os.path.join(work_dir, name))
+    try:
+        os.rmdir(work_dir)
+    except OSError:
+        pass  # Not empty
+
+
+# Row number across all input files, as the row id of tables that have none
+_FILE_ROW_ID = "CAST(off.base_offset + src.file_row_number AS UBIGINT)"
+_JOIN_FILE_OFFSETS = (
+    "INNER JOIN \"__at_file_offsets\" AS off "
+    "ON replace(src.filename, '\\', '/') = off.file_path"
+)
+
+
+def _find_repeats(
+    con: duckdb.DuckDBPyConnection,
+    source: tuple[str, str, list[str]],
+    lookalikes: str,
+    answer: str,
+) -> None:
+    """Find which look-alike rows are equal in the source too, and write their row ids.
+
+    The tiles leave out some columns and round others, so rows that look the same there can still
+    differ. `source` is the FROM clause (table alias `src`), the row id expression and the columns
+    to compare. Rows of one group that are equal in all of them count as one row and its repeats.
+    """
+    from_sql, row_id, columns = source
+    q = ArrowTilesBuilder._quote_ident
+    with pa.OSFile(lookalikes, "rb") as f, pa.ipc.open_stream(f) as rows:
+        con.register("__at_tmp_lookalikes", rows)
+        con.execute(
+            'CREATE OR REPLACE TEMP TABLE "__at_lookalikes" AS SELECT * FROM __at_tmp_lookalikes'
+        )
+        con.unregister("__at_tmp_lookalikes")
+    same = ", ".join(["look.grp", *(f"src.{q(c)}" for c in columns)])
+    repeats = con.sql(
+        f"""
+        SELECT row_id FROM (
+            SELECT look.row_id, row_number() OVER (PARTITION BY {same} ORDER BY look.row_id) AS nth
+            FROM {from_sql}
+            INNER JOIN "__at_lookalikes" AS look ON look.row_id = CAST({row_id} AS UBIGINT)
+        ) WHERE nth > 1
+        """
+    ).to_arrow_reader(batch_size=100_000)
+    with pa.OSFile(answer, "wb") as f, pa.ipc.new_stream(f, repeats.schema) as out:
+        for batch in repeats:
+            out.write_batch(batch)
+    con.execute('DROP TABLE "__at_lookalikes"')
+
+
+def _parse_memory(text: str) -> int:
+    """Parse DuckDB's rendering of a memory size, e.g. '37.2 GiB'."""
+    m = re.match(r"^\s*([\d.]+)\s*([KMGT]?)i?B(?:ytes)?\s*$", text.replace("bytes", "B"))
+    if not m:
+        raise ValueError(f"Unrecognised memory size '{text}'")
+    return int(float(m.group(1)) * _MEMORY_UNITS[m.group(2) or "B"])
+
+
 class ArrowTilesBuilder:
     """Two-pass out-of-core DuckDB + Rust ArrowTiles v0.1 builder."""
 
@@ -230,6 +302,7 @@ class ArrowTilesBuilder:
         rayon_threads = max(1, total_threads - duckdb_threads)
 
         self.rayon_threads = rayon_threads
+        self.total_threads = total_threads
         self.show_progress = show_progress
 
         self._explicit_temp_dir = temp_dir is not None
@@ -444,8 +517,7 @@ class ArrowTilesBuilder:
         id_col: str | None = None,
         allow_oversize_leaves: bool = False,
         resume: bool = False,
-        z_buffer_limit: int = 100_000,
-        chunk_buffer_limit: int = 500_000,
+        repeated_rows: str = "warn",
         custom_metadata: str | None = None,
         categorical_columns: dict[str, list[str]] | None = None,
         downcast_float32_cols: set[str] | None = None,
@@ -458,13 +530,26 @@ class ArrowTilesBuilder:
         _source_fingerprint: Any = None,
         _pass1_only: bool = False,
         _priority_column_name: str | None = None,
+        _compare_source: tuple[str, str, list[str]] | None = None,
+        _region_zoom: int | None = None,
+        _memory_budget: int | None = None,
     ) -> dict[str, Any]:
-        """Execute the 2-pass DuckDB + Rust ArrowTiles v0.1 pipeline."""
+        """Build an archive: DuckDB streams rows into regions, then Rust builds each region.
+
+        `repeated_rows` covers rows equal in every column of the source except the row id, whether
+        or not a column is stored in the archive: "warn" reports them, "drop" keeps one of each,
+        "error" stops, "keep" skips the check.
+        """
         if self.con is None:
             raise RuntimeError("ArrowTilesBuilder connection is already closed")
 
         if resume and not self._explicit_temp_dir:
             raise ValueError("--resume requires an explicit temp_dir")
+
+        if repeated_rows not in REPEATED_ROWS_CHOICES:
+            raise ValueError(
+                f"repeated_rows must be one of {REPEATED_ROWS_CHOICES}, got '{repeated_rows}'"
+            )
 
         if id_col is None or not str(id_col).strip():
             raise ValueError(
@@ -494,6 +579,14 @@ class ArrowTilesBuilder:
             eff_grid_size = int(grid_size)
             if not (16 <= eff_grid_size <= 512):
                 raise ValueError(f"grid_size must be between 16 and 512, got {eff_grid_size}")
+            grid_rows = eff_grid_size**2
+            uses_grid = sampling == "even_coverage" and nominal_max_zoom > 0
+            if uses_grid and grid_rows > configured_max_tile_rows:
+                raise ValueError(
+                    f"grid_size {eff_grid_size} allows up to {grid_rows:,} rows in a tile, more "
+                    f"than max_tile_rows ({configured_max_tile_rows:,}). Lower grid_size, or raise "
+                    f"max_tile_rows to at least {grid_rows:,}."
+                )
 
         # Strictly validate custom_metadata upfront before Pass 1 spends compute
         normalized_custom_metadata: str | None = None
@@ -592,11 +685,11 @@ class ArrowTilesBuilder:
                 "column": str(_priority_column_name) if _priority_column_name is not None else sort_col,
                 "order": sort_dir_clean.lower(),
             }
-            order_dir_pass = f"{sort_dir_clean} NULLS LAST"
+            descending = sort_dir_clean == "DESC"
         else:
             sort_key_expr = _duckdb_splitmix64_sql(f"src.{q_id}", int(seed))
             priority_meta = {"kind": "random", "seed": int(seed)}
-            order_dir_pass = "ASC NULLS LAST"
+            descending = False
 
         source_col_types_for_stats: list[tuple[str, str]] = [
             (col, schema_map[col])
@@ -700,8 +793,21 @@ class ArrowTilesBuilder:
 
         dropped_cols_list = [str(c) for c in (dropped_columns or [])]
 
+        # What the tiles do not store exactly, for telling repeated rows from look-alikes.
+        # Maps are compared here too, because the engine cannot compare them.
+        from_sql, source_id, compare_cols = _compare_source or (
+            f"({input_query}) AS src",
+            f"src.{q_id}",
+            [x_col, y_col, *sorted(downcast_f32_set)],
+        )
+        compare_cols = [*compare_cols, *(c for c, t in retained_col_types if "MAP(" in t)]
+        compare_source = (from_sql, source_id, compare_cols)
+
+        from arrowtiles import __version__  # Set only once the package has loaded this module
+
         # Compute full SHA-256 build fingerprint for --resume safety
         fingerprint_payload = {
+            "arrowtiles": __version__,
             "source": _source_fingerprint if _source_fingerprint is not None else {"query": input_query},
             "nominal_max_zoom": int(nominal_max_zoom),
             "tile_capacity": int(tile_capacity),
@@ -721,294 +827,245 @@ class ArrowTilesBuilder:
 
         t_global = time.time()
         output_path_str = str(output_path)
-        temp_partition_dir = os.path.join(self.temp_dir, "partitions")
-        manifest_path = os.path.join(temp_partition_dir, "manifest.json")
-        os.makedirs(temp_partition_dir, exist_ok=True)
+        work_dir = os.path.join(self.temp_dir, _WORK_DIR_NAME)
+        manifest_path = os.path.join(work_dir, "manifest.json")
+        memory_budget = _memory_budget
+        if memory_budget is None:
+            limit = self.con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0]
+            memory_budget = int(_parse_memory(str(limit)) * 0.6)
 
-        def _get_z(filepath: str) -> int:
-            basename = os.path.basename(filepath)
-            try:
-                return int(basename.split("_")[1].split(".")[0])
-            except (IndexError, ValueError):
-                return 0
-
-        try:
-            # ==========================================
-            # PASS 1: DuckDB Priority Sort -> Rust 2-Stage Bucketer
-            # ==========================================
-            resumed_pass1 = False
-            actual_max_z = 0
-            observed_z20 = 0
-            bucketed_rows = 0
-
-            existing_partitions = glob.glob(os.path.join(temp_partition_dir, "z_*.parquet"))
-            if resume and existing_partitions and os.path.isfile(manifest_path):
-                try:
-                    with open(manifest_path, "r", encoding="utf-8") as mf:
-                        manifest = json.load(mf)
-                except Exception:
-                    manifest = {}
-
-                expected_deepest = os.path.join(
-                    temp_partition_dir, f"z_{int(manifest.get('actual_max_z', -1))}.parquet"
-                )
-                manifest_parts = manifest.get("partitions")
-                disk_part_names = {os.path.basename(p) for p in existing_partitions}
-                parts_valid = (
-                    isinstance(manifest_parts, list)
-                    and len(manifest_parts) > 0
-                    and len(manifest_parts) == len(disk_part_names)
-                )
-                if parts_valid:
-                    for pe in manifest_parts:
-                        if not isinstance(pe, dict):
-                            parts_valid = False
-                            break
-                        pf_name = str(pe.get("file", ""))
-                        pf_size = pe.get("size")
-                        pf_path = os.path.join(temp_partition_dir, pf_name)
-                        if (
-                            not pf_name
-                            or pf_name not in disk_part_names
-                            or not isinstance(pf_size, int)
-                            or not os.path.isfile(pf_path)
-                            or os.path.getsize(pf_path) != pf_size
-                        ):
-                            parts_valid = False
-                            break
-
-                if (
-                    manifest.get("format") == "arrowtiles-partitions-v2"
-                    and manifest.get("fingerprint") == manifest_fingerprint
-                    and os.path.isfile(expected_deepest)
-                    and parts_valid
-                ):
-                    actual_max_z = int(manifest["actual_max_z"])
-                    observed_z20 = int(manifest["observed_z20"])
-                    bucketed_rows = int(manifest["total_rows"])
-                    total_dropped_rows = int(manifest.get("dropped_rows", total_dropped_rows))
-                    resumed_pass1 = True
-                else:
-                    print(
-                        "[ArrowTiles] --resume manifest fingerprint mismatch or incomplete partitions; "
-                        "invalidating stale partitions and re-running Pass 1.",
-                        flush=True,
-                    )
-
-            if not resumed_pass1:
-                for stale_file in glob.glob(os.path.join(temp_partition_dir, "*")):
-                    if os.path.isfile(stale_file):
-                        os.remove(stale_file)
-
-                query_pass1 = f"""
-                    SELECT *
-                    FROM ({valid_projected_sql}) AS __at_p1
-                    ORDER BY "__at_sort_key" {order_dir_pass}, "row_id" ASC
-                """
-                reader_pass1 = self.con.sql(query_pass1).to_arrow_reader(batch_size=100_000)
-
-                c_stream_pass1 = pc.ffi.new("struct ArrowArrayStream*")
-                ptr_pass1 = int(pc.ffi.cast("uintptr_t", c_stream_pass1))
-                reader_pass1._export_to_c(ptr_pass1)
-
-                actual_max_z, observed_z20, bucketed_rows = core.run_bucketer(
-                    ptr_pass1,
-                    temp_partition_dir,
-                    int(nominal_max_zoom),
-                    int(tile_capacity),
-                    int(configured_max_tile_rows),
-                    int(eff_grid_size),
-                    sampling,
-                    bool(allow_oversize_leaves),
-                    "__at_x_norm",
-                    "__at_y_norm",
-                    int(z_buffer_limit),
-                    self.rayon_threads,
-                )
-                del reader_pass1
-
-                sorted_parts = sorted(
-                    glob.glob(os.path.join(temp_partition_dir, "z_*.parquet")),
-                    key=_get_z,
-                )
-                manifest_payload = {
-                    "format": "arrowtiles-partitions-v2",
-                    "fingerprint": manifest_fingerprint,
-                    "actual_max_z": int(actual_max_z),
-                    "observed_z20": int(observed_z20),
-                    "total_rows": int(bucketed_rows),
-                    "dropped_rows": int(total_dropped_rows),
-                    "dropped_columns": dropped_cols_list,
-                    "nominal_max_zoom": int(nominal_max_zoom),
-                    "tile_capacity": int(tile_capacity),
-                    "max_tile_rows": int(configured_max_tile_rows),
-                    "sampling": sampling,
-                    "grid_size": int(eff_grid_size),
-                    "partitions": [
-                        {"file": os.path.basename(p), "size": int(os.path.getsize(p))}
-                        for p in sorted_parts
-                    ],
-                }
-                manifest_tmp = f"{manifest_path}.tmp"
-                with open(manifest_tmp, "w", encoding="utf-8") as mf:
-                    json.dump(manifest_payload, mf, allow_nan=False, sort_keys=True, indent=2)
-                os.replace(manifest_tmp, manifest_path)
-
-            if _pass1_only:
-                for tbl_name, _ in cat_lookup_tables.values():
-                    self.con.execute(f"DROP TABLE IF EXISTS {q(tbl_name)}")
-                return {
-                    "output_path": output_path_str,
-                    "total_rows": int(bucketed_rows),
-                    "dropped_rows": int(total_dropped_rows),
-                    "dropped_columns": dropped_cols_list,
-                    "actual_max_zoom": int(actual_max_z),
-                    "resumed_pass1": resumed_pass1,
-                    "pass1_only": True,
-                    "fingerprint": manifest_fingerprint,
-                    "elapsed_seconds": time.time() - t_global,
-                }
-
-            # ==========================================
-            # PASS 2: DuckDB Hilbert Sort -> Rust Packer
-            # ==========================================
-            t_pass2_start = time.time()
-            pass1_seconds = t_pass2_start - t_global
-            partitions = sorted(
-                glob.glob(os.path.join(temp_partition_dir, "z_*.parquet")),
-                key=_get_z,
-            )
-            if not partitions:
-                raise RuntimeError("No partition files were produced in Pass 1")
-
-            effective_max_tile_rows = (
-                max(configured_max_tile_rows, int(observed_z20))
-                if allow_oversize_leaves
-                else configured_max_tile_rows
-            )
-
-            spec_metadata: dict[str, Any] = {
-                "format": SPEC_FORMAT,
-                "version": SPEC_VERSION,
-                "tiling": SPEC_TILING,
-                "bounds": {
-                    "min_x": float(bounds_meta["min_x"]),
-                    "max_x": float(bounds_meta["max_x"]),
-                    "min_y": float(bounds_meta["min_y"]),
-                    "max_y": float(bounds_meta["max_y"]),
-                },
-                "priority": priority_meta,
-                "sampling": sampling,
-                "grid_size": int(eff_grid_size),
-                "nominal_max_zoom": int(nominal_max_zoom),
-                "tile_capacity": int(tile_capacity),
-                "max_tile_rows": int(effective_max_tile_rows),
-                "total_rows": int(bucketed_rows),
-                "dropped_rows": int(total_dropped_rows),
-                "dropped_columns": dropped_cols_list,
-                "stats": computed_stats,
-            }
-            if view:
-                spec_metadata["view"] = view
-
-            spec_metadata_json = json.dumps(spec_metadata, allow_nan=False, sort_keys=True)
-
-            first_part_sql = self._sql_str(Path(partitions[0]).as_posix())
-            first_part_schema = (
-                self.con.sql(f"SELECT * FROM read_parquet({first_part_sql}) LIMIT 0")
-                .to_arrow_table()
-                .schema
-            )
-            empty_table = pa.Table.from_arrays(
-                [pa.array([], type=t) for t in first_part_schema.types],
-                schema=first_part_schema,
-            )
-            dummy_reader = pa.RecordBatchReader.from_batches(
-                first_part_schema, empty_table.to_batches()
-            )
-
-            c_schema_stream = pc.ffi.new("struct ArrowArrayStream*")
-            ptr_schema = int(pc.ffi.cast("uintptr_t", c_schema_stream))
-            dummy_reader._export_to_c(ptr_schema)
-
-            packer = core.ArrowTilesPacker(
-                output_path_str,
-                ptr_schema,
-                int(chunk_buffer_limit),
-                int(actual_max_z),
-                int(effective_max_tile_rows),
-                spec_metadata_json,
-                normalized_custom_metadata,
-                self.rayon_threads,
-            )
-
-            part_iter = (
-                tqdm(partitions, desc="Packing Tiles") if self.show_progress else partitions
-            )
-            for part in part_iter:
-                part_sql = self._sql_str(Path(part).as_posix())
-                query_pass2 = f"""
-                    SELECT *
-                    FROM read_parquet({part_sql})
-                    ORDER BY final_tile_id ASC, "__at_sort_key" {order_dir_pass}, "row_id" ASC
-                """
-                reader_pass2 = self.con.sql(query_pass2).to_arrow_reader(batch_size=100_000)
-
-                c_stream_pass2 = pc.ffi.new("struct ArrowArrayStream*")
-                ptr_pass2 = int(pc.ffi.cast("uintptr_t", c_stream_pass2))
-                reader_pass2._export_to_c(ptr_pass2)
-
-                packer.process_batch(ptr_pass2)
-                del reader_pass2
-
-            (
-                packed_rows,
-                observed_max_rows,
-                max_compressed_bytes,
-                overview_z0_2_bytes,
-            ) = packer.finalize()
-
-            if int(packed_rows) != int(bucketed_rows):
-                raise RuntimeError(
-                    f"Pass 2 row count mismatch: packed {packed_rows} rows != bucketed {bucketed_rows} rows"
-                )
-
-            if int(overview_z0_2_bytes) > OVERVIEW_Z0_2_WARN_BYTES:
-                ov_mib = int(overview_z0_2_bytes) / (1024.0 * 1024.0)
+        # ==========================================
+        # PASS 1: stream rows into quadtree regions on disk, in any order
+        # ==========================================
+        regions: list[tuple[int, int, int]] | None = None
+        if resume:
+            regions, resumed_dropped = _load_regions(manifest_path, manifest_fingerprint)
+            if regions is None and os.path.isfile(manifest_path):
                 print(
-                    f"[ArrowTiles] Warning: Z=0..2 overview tiles total {ov_mib:.2f} MiB "
-                    f"(> 10.0 MiB). On wide tables, pass --columns (or columns=[...]) to retain "
-                    f"only active visual columns for faster initial streaming.",
+                    "[ArrowTiles] --resume manifest fingerprint mismatch or incomplete regions; "
+                    "discarding them and re-running Pass 1.",
                     flush=True,
                 )
+            elif regions is not None:
+                total_dropped_rows = resumed_dropped
+        resumed_pass1 = regions is not None
 
+        if regions is None:
+            _clear_work_dir(work_dir)
+            os.makedirs(work_dir, exist_ok=True)
+
+            region_zoom = _region_zoom
+            if region_zoom is None:
+                region_zoom = 0
+                while region_zoom < 4 and _valid_in > REGION_TARGET_ROWS * 4**region_zoom:
+                    region_zoom += 1
+
+            reader = self.con.sql(valid_projected_sql).to_arrow_reader(batch_size=100_000)
+            c_stream = pc.ffi.new("struct ArrowArrayStream*")
+            ptr = int(pc.ffi.cast("uintptr_t", c_stream))
+            reader._export_to_c(ptr)
+            regions = core.scatter_regions(
+                ptr,
+                work_dir,
+                int(region_zoom),
+                max(1, memory_budget // 3),
+                "__at_x_norm",
+                "__at_y_norm",
+                self.rayon_threads,
+            )
+            del reader
+
+            manifest_payload = {
+                "format": _MANIFEST_FORMAT,
+                "fingerprint": manifest_fingerprint,
+                "dropped_rows": int(total_dropped_rows),
+                "regions": [list(r) for r in regions],
+                "files": {
+                    name: os.path.getsize(os.path.join(work_dir, name))
+                    for name in sorted(os.listdir(work_dir))
+                    if name.startswith("region_")
+                },
+            }
+            manifest_tmp = f"{manifest_path}.tmp"
+            with open(manifest_tmp, "w", encoding="utf-8") as mf:
+                json.dump(manifest_payload, mf, allow_nan=False, sort_keys=True)
+            os.replace(manifest_tmp, manifest_path)
+
+        if _pass1_only:
             for tbl_name, _ in cat_lookup_tables.values():
                 self.con.execute(f"DROP TABLE IF EXISTS {q(tbl_name)}")
-
-            try:
-                if os.path.exists(temp_partition_dir):
-                    shutil.rmtree(temp_partition_dir)
-            except OSError:
-                pass
-
-            t_done = time.time()
             return {
                 "output_path": output_path_str,
-                "total_rows": int(packed_rows),
+                "total_rows": sum(r[2] for r in regions),
                 "dropped_rows": int(total_dropped_rows),
                 "dropped_columns": dropped_cols_list,
-                "actual_max_zoom": int(actual_max_z),
-                "observed_max_tile_rows": int(observed_max_rows),
-                "max_compressed_tile_bytes": int(max_compressed_bytes),
-                "overview_z0_2_bytes": int(overview_z0_2_bytes),
                 "resumed_pass1": resumed_pass1,
+                "pass1_only": True,
                 "fingerprint": manifest_fingerprint,
-                "pass1_seconds": round(pass1_seconds, 3),
-                "pass2_seconds": round(t_done - t_pass2_start, 3),
-                "elapsed_seconds": t_done - t_global,
+                "elapsed_seconds": time.time() - t_global,
             }
-        except Exception:
-            raise
+
+        # ==========================================
+        # PASS 2: build each region on its own, then copy the tiles into the archive in order
+        # ==========================================
+        t_pass2_start = time.time()
+        pass1_seconds = t_pass2_start - t_global
+        if self.show_progress:
+            print(f"[ArrowTiles] Building tiles from {len(regions)} region(s)...", flush=True)
+        tiles = core.pack_regions(
+            work_dir,
+            regions,
+            sampling,
+            int(nominal_max_zoom),
+            int(tile_capacity),
+            int(configured_max_tile_rows),
+            int(eff_grid_size),
+            bool(allow_oversize_leaves),
+            descending,
+            repeated_rows,
+            lambda rows, answer: _find_repeats(self.con, compare_source, rows, answer),
+            memory_budget,
+            not self._explicit_temp_dir,  # A resume needs the region files
+            self.total_threads,
+        )
+        if tiles.repeated_rows:
+            if repeated_rows == "drop":
+                total_dropped_rows += tiles.repeated_rows
+                for col, n in tiles.dropped_nulls.items():
+                    if "null_count" in computed_stats.get(col, {}):
+                        computed_stats[col]["null_count"] -= n
+                note = "Dropped"
+            else:
+                note = "Warning: found"
+            print(
+                f"[ArrowTiles] {note} {tiles.repeated_rows:,} repeated row(s): same position and "
+                f"same values as another row in every column of the source."
+                + ("" if repeated_rows == "drop" else ' Use --repeated-rows drop to keep one of each.'),
+                flush=True,
+            )
+
+        effective_max_tile_rows = (
+            max(configured_max_tile_rows, int(tiles.max_rows_deepest))
+            if allow_oversize_leaves
+            else configured_max_tile_rows
+        )
+
+        spec_metadata: dict[str, Any] = {
+            "format": SPEC_FORMAT,
+            "version": SPEC_VERSION,
+            "tiling": SPEC_TILING,
+            "bounds": {
+                "min_x": float(bounds_meta["min_x"]),
+                "max_x": float(bounds_meta["max_x"]),
+                "min_y": float(bounds_meta["min_y"]),
+                "max_y": float(bounds_meta["max_y"]),
+            },
+            "priority": priority_meta,
+            "sampling": sampling,
+            "grid_size": int(eff_grid_size),
+            "nominal_max_zoom": int(nominal_max_zoom),
+            "tile_capacity": int(tile_capacity),
+            "max_tile_rows": int(effective_max_tile_rows),
+            "total_rows": int(tiles.total_rows),
+            "dropped_rows": int(total_dropped_rows),
+            "dropped_columns": dropped_cols_list,
+            "stats": computed_stats,
+        }
+        if view:
+            spec_metadata["view"] = view
+
+        spec_metadata_json = json.dumps(spec_metadata, allow_nan=False, sort_keys=True)
+
+        in_schema = (
+            self.con.sql(f"SELECT * FROM ({valid_projected_sql}) LIMIT 0").to_arrow_table().schema
+        )
+        stored = [f for f in in_schema if not f.name.startswith("__at_")]  # row_id is the first
+        places = [("x_u16", pa.uint16()), ("y_u16", pa.uint16()), ("z", pa.uint8())]
+        tile_schema = pa.schema([stored[0], *places, *stored[1:]])
+        dummy_reader = pa.RecordBatchReader.from_batches(tile_schema, [])
+
+        c_schema_stream = pc.ffi.new("struct ArrowArrayStream*")
+        ptr_schema = int(pc.ffi.cast("uintptr_t", c_schema_stream))
+        dummy_reader._export_to_c(ptr_schema)
+
+        packer = core.ArrowTilesPacker(
+            output_path_str,
+            ptr_schema,
+            500_000,
+            int(tiles.max_zoom),
+            int(effective_max_tile_rows),
+            spec_metadata_json,
+            normalized_custom_metadata,
+            self.rayon_threads,
+        )
+
+        packer.append_tiles(tiles)
+        (
+            packed_rows,
+            observed_max_rows,
+            max_compressed_bytes,
+            overview_z0_2_bytes,
+        ) = packer.finalize()
+
+        expected_rows = sum(r[2] for r in regions)
+        if repeated_rows == "drop":
+            expected_rows -= tiles.repeated_rows
+        if int(packed_rows) != expected_rows:
+            raise RuntimeError(f"Packed {packed_rows} rows, expected {expected_rows}")
+
+        if int(overview_z0_2_bytes) > OVERVIEW_Z0_2_WARN_BYTES:
+            ov_mib = int(overview_z0_2_bytes) / (1024.0 * 1024.0)
+            print(
+                f"[ArrowTiles] Warning: Z=0..2 overview tiles total {ov_mib:.2f} MiB "
+                f"(> 10.0 MiB). On wide tables, pass --columns (or columns=[...]) to retain "
+                f"only active visual columns for faster initial streaming.",
+                flush=True,
+            )
+
+        for tbl_name, _ in cat_lookup_tables.values():
+            self.con.execute(f"DROP TABLE IF EXISTS {q(tbl_name)}")
+
+        try:
+            _clear_work_dir(work_dir)
+        except OSError:
+            pass
+
+        t_done = time.time()
+        return {
+            "output_path": output_path_str,
+            "total_rows": int(packed_rows),
+            "dropped_rows": int(total_dropped_rows),
+            "dropped_columns": dropped_cols_list,
+            "actual_max_zoom": int(tiles.max_zoom),
+            "observed_max_tile_rows": int(observed_max_rows),
+            "max_compressed_tile_bytes": int(max_compressed_bytes),
+            "overview_z0_2_bytes": int(overview_z0_2_bytes),
+            "repeated_rows": int(tiles.repeated_rows),
+            "resumed_pass1": resumed_pass1,
+            "fingerprint": manifest_fingerprint,
+            "pass1_seconds": round(pass1_seconds, 3),
+            "pass2_seconds": round(t_done - t_pass2_start, 3),
+            "elapsed_seconds": t_done - t_global,
+        }
+
+
+def _load_regions(
+    manifest_path: str, fingerprint: str
+) -> tuple[list[tuple[int, int, int]] | None, int]:
+    """Return the regions of an earlier Pass 1, or None if they are missing or do not match."""
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as mf:
+            manifest = json.load(mf)
+        if manifest["format"] != _MANIFEST_FORMAT or manifest["fingerprint"] != fingerprint:
+            return None, 0
+        for name, size in manifest["files"].items():
+            if os.path.getsize(os.path.join(os.path.dirname(manifest_path), name)) != size:
+                return None, 0
+        return [(int(z), int(h), int(n)) for z, h, n in manifest["regions"]], int(
+            manifest["dropped_rows"]
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, 0
 
 
 def _prepare_parquet_files_and_offsets(
@@ -1081,6 +1138,7 @@ def build_generic(
     allow_oversize_leaves: bool = False,
     row_limit: int | None = None,
     resume: bool = False,
+    repeated_rows: str = "warn",
     memory_limit: str = "40GB",
     temp_dir: str | os.PathLike[str] | None = None,
     threads: int | None = None,
@@ -1203,11 +1261,8 @@ def build_generic(
                 else ""
             )
         else:
-            row_id_expr = 'CAST(off.base_offset + src.file_row_number AS UBIGINT) AS "__at_row_id"'
-            join_offsets_sql = (
-                "INNER JOIN \"__at_file_offsets\" AS off "
-                "ON replace(src.filename, '\\', '/') = off.file_path"
-            )
+            row_id_expr = f'{_FILE_ROW_ID} AS "__at_row_id"'
+            join_offsets_sql = _JOIN_FILE_OFFSETS
             read_pq_sql = f"read_parquet({files_sql}, filename=true, file_row_number=true)"
             limit_clause = (
                 f"WHERE (off.base_offset + src.file_row_number) < {int(row_limit)}"
@@ -1522,6 +1577,7 @@ def build_generic(
             seed=seed,
             id_col="row_id",
             allow_oversize_leaves=allow_oversize_leaves,
+            repeated_rows=repeated_rows,
             resume=resume,
             custom_metadata=extra_custom_json,
             categorical_columns=categorical_columns,
@@ -1535,6 +1591,15 @@ def build_generic(
             _source_fingerprint=source_fp,
             _pass1_only=_pass1_only,
             _priority_column_name=priority_col_override,
+            _compare_source=(
+                f"{read_pq_sql} AS src {join_offsets_sql}",
+                f"src.{q(id_col)}" if id_col is not None else _FILE_ROW_ID,
+                [
+                    c
+                    for c in all_cols
+                    if c != id_col and (c not in payload_cols or c in downcast_float32_cols)
+                ],
+            ),
         )
 
 
@@ -1550,6 +1615,7 @@ def build_gaia(
     allow_oversize_leaves: bool = False,
     custom_config: str | None = None,
     resume: bool = False,
+    repeated_rows: str = "warn",
     memory_limit: str = "40GB",
     temp_dir: str | os.PathLike[str] | None = None,
     threads: int | None = None,
@@ -1623,9 +1689,13 @@ def build_gaia(
             if row_limit is not None
             else ""
         )
+        numbered_files_sql = (
+            f"read_parquet({files_sql}, filename=true, file_row_number=true) AS src "
+            f"{_JOIN_FILE_OFFSETS}"
+        )
         raw_gaia_sql = f"""
             SELECT
-                CAST(off.base_offset + src.file_row_number AS UBIGINT) AS "row_id",
+                {_FILE_ROW_ID} AS "row_id",
                 src.{q('ra')} AS ra,
                 src.{q('dec')} AS dec,
                 {mag_src_expr} AS phot_g_mean_mag,
@@ -1635,9 +1705,7 @@ def build_gaia(
                 {opt_exprs['pmdec']} AS pmdec,
                 {opt_exprs['radial_velocity']} AS radial_velocity,
                 {opt_exprs['teff_gspphot']} AS teff_gspphot
-            FROM read_parquet({files_sql}, filename=true, file_row_number=true) AS src
-            INNER JOIN "__at_file_offsets" AS off
-                ON replace(src.filename, '\\', '/') = off.file_path
+            FROM {numbered_files_sql}
             {limit_clause}
         """
 
@@ -1804,6 +1872,7 @@ def build_gaia(
             grid_size=grid_size,
             id_col="row_id",
             allow_oversize_leaves=allow_oversize_leaves,
+            repeated_rows=repeated_rows,
             resume=resume,
             custom_metadata=extra_custom_json,
             bounds=bounds_dict,
@@ -1814,4 +1883,5 @@ def build_gaia(
             _prevalidated_counts=(valid_in, dropped_rows),
             _source_fingerprint=source_fp,
             _pass1_only=_pass1_only,
+            _compare_source=(numbered_files_sql, _FILE_ROW_ID, [str(r[0]) for r in src_desc]),
         )

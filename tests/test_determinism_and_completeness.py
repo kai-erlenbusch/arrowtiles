@@ -321,7 +321,7 @@ def test_resume_true_byte_identical_and_invalidates_stale_manifest(tmp_path: Pat
         _pass1_only=True,
     )
     assert res_p1["pass1_only"] is True
-    assert (resume_tmp / "partitions" / "manifest.json").is_file()
+    assert (resume_tmp / "arrowtiles_partitions" / "manifest.json").is_file()
 
     resumed_out = tmp_path / "resumed.arrowtiles"
     res_p2 = build_generic(

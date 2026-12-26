@@ -299,7 +299,7 @@ def test_narrow_span_float64_retention_and_utc_temporal_stats(tmp_path: Path) ->
 def test_resume_deleted_intermediate_partition_and_concurrent_default_temp_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify deleting z_0.parquet invalidates --resume cleanly and temp_dir=None is concurrency-safe."""
+    """Verify deleting a region file invalidates --resume cleanly and temp_dir=None is concurrency-safe."""
     monkeypatch.chdir(tmp_path)
     pq_path = tmp_path / "pts.parquet"
     con = duckdb.connect()
@@ -353,10 +353,8 @@ def test_resume_deleted_intermediate_partition_and_concurrent_default_temp_dir(
         show_progress=False,
         _pass1_only=True,
     )
-    # Delete intermediate z_0.parquet while keeping deepest partition & manifest
-    z0_file = resume_temp / "partitions" / "z_0.parquet"
-    assert z0_file.is_file()
-    z0_file.unlink()
+    # Delete one region file while keeping the manifest
+    next((resume_temp / "arrowtiles_partitions").glob("region_*.rows")).unlink()
 
     resumed_out = tmp_path / "resumed.arrowtiles"
     res_info = build_generic(

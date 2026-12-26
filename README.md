@@ -25,26 +25,24 @@ Traditional multiscale scatterplots write hundreds of thousands of tiny `.feathe
 
 ---
 
-## Architecture: Deterministic 2-Pass Pipeline
+## Architecture: Build by Region, No Global Sort
 
 ```mermaid
 flowchart TD
-    A[("Input Parquet File(s) / Glob")] -->|"Single-Pass SQL Preflight + Priority Order"| B["DuckDB Out-of-Core Stream"]
-    subgraph "Pass 1: Deterministic 2-Stage Bucketing (Rust PyO3)"
-        B -->|"Arrow C Data Interface"| C["Stage A (Rayon): Stateless 20-bit Hilbert & Cell Coords"]
-        C --> D["Stage B (Sequential): Priority Slot Claiming (even_coverage / proportional)"]
-        D --> E[("Per-Zoom Partitions: partitions/z_00..z_NN.parquet + SHA-256 manifest.json")]
+    A[("Input Parquet File(s) / Glob")] -->|"One preflight scan"| B["DuckDB stream, any row order"]
+    subgraph "Pass 1: split the plane (Rust)"
+        B -->|"Arrow C Data Interface"| C[("Quadtree regions on disk + manifest.json")]
     end
-    subgraph "Pass 2: Per-Zoom Hilbert Sort & Parallel Zstd Packing"
-        E -->|"Per-Zoom Hilbert Order"| F["DuckDB Per-Level Stream"]
-        F -->|"Arrow C Data Interface"| G["Rust Rayon Pool: Strip Arrow Schema + Zstd Compress"]
-        G --> H[("Single .arrowtiles Archive (PMTiles v3)")]
+    subgraph "Pass 2: build regions in parallel (Rust)"
+        C --> D["Decide which rows the tiles above the regions keep"]
+        D --> E["Each region alone: priority order, place rows, compress tiles"]
+        E --> F[("Single .arrowtiles archive (PMTiles v3)")]
     end
 ```
 
-1. **Single-Pass SQL Preflight (`arrowtiles/builder.py`):** DuckDB computes global bounds, row counts, `id_col` uniqueness, numeric `min`/`max` stats, and categorical dictionaries in one scan—automatically omitting unrequested Pandas index columns (`__index_level_<N>__`) and high-cardinality free-text columns (`distinct > 4,096`), and downcasting finite in-range `Float64` (`DOUBLE`) payload columns to `Float32` unless `--keep-float64` is passed.
-2. **Pass 1 — Zero-Atomic 2-Stage Bucketer (`arrowtiles-engine/src/lib.rs`):** DuckDB streams rows ordered by `(priority_key, row_id ASC)`—either an explicit `sort_col` (e.g. `phot_g_mean_mag ASC`) or portable `SplitMix64(row_id, seed)`—into Rust via the Arrow C Data Interface. Stage A computes `fast_hilbert` coordinates across all CPU cores; Stage B assigns zoom levels deterministically without atomic contention and writes per-zoom Parquet partitions (`z_00.parquet .. z_NN.parquet`) plus a cryptographic `manifest.json` (`--resume`).
-3. **Pass 2 — Per-Zoom Packing:** Each zoom partition is sorted in memory by `(tile_id, hilbert_20, priority_ord)`, stripped of redundant per-tile Arrow IPC schema headers (stored once as base64 `arrow_schema` in metadata), Zstd-compressed in parallel via Rayon, and written into a PMTiles v3 archive.
+1. **Preflight (`arrowtiles/builder.py`):** DuckDB computes bounds, row counts, `id_col` uniqueness, numeric `min`/`max` and category lists in one scan. It omits unrequested Pandas index columns (`__index_level_<N>__`) and high-cardinality text (`distinct > 4,096`), and stores in-range `Float64` columns as `Float32` unless `--keep-float64` is passed.
+2. **Pass 1:** rows stream straight into quadtree regions on disk, unsorted. Regions too large for `--memory-limit` are split again.
+3. **Pass 2 (`arrowtiles-engine/src/regions.rs`):** in priority order (`--sort-col`, or `SplitMix64(row_id, seed)`), each row takes the first free place from zoom 0 down. A place always goes to its highest-priority contender, so the result does not depend on arrival order, region size or thread count, and regions can be built side by side. Tiles are then Zstd-compressed and copied into the archive in tile order.
 
 ---
 
@@ -67,7 +65,7 @@ pip install "maturin>=1.4,<2.0"
 pip install -e ".[dev]" --no-build-isolation
 maturin develop --release
 
-# Run the test suite (67 tests):
+# Run the test suite:
 pytest -v
 ```
 
@@ -117,7 +115,8 @@ arrowtiles inspect "embeddings.arrowtiles"
 | `--id-col` | Optional unique unsigned integer row ID column (defaults to dense `0 .. N-1` Parquet offset). |
 | `--keep-source-xy` | Retain raw `Float32`/`Float64` source X/Y columns alongside quantized `x_u16`/`y_u16`. |
 | `--keep-float64` | Retain `Float64` (`DOUBLE`) payload columns instead of downcasting in-range floats to `Float32`. |
-| `--temp-dir`, `--resume` | Persist Pass 1 zoom partitions in `--temp-dir` and reuse verified SHA-256 `manifest.json` on `--resume`. |
+| `--temp-dir`, `--resume` | Keep the Pass 1 regions in `--temp-dir` and reuse them on `--resume` if the input and settings still match. Needs about 100 bytes of free disk per row on a Gaia-like table. |
+| `--repeated-rows` | Rows equal to another in every column of the source except the row id, including columns that are not stored in the archive: `warn` (default, count them), `drop` (keep one of each), `error`, or `keep` (skip the check). |
 
 ---
 
