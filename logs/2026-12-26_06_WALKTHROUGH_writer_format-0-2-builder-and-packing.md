@@ -18,7 +18,7 @@ Local commits on the branch `spec/0.2`: `510c6b6` (builder) and the packing comm
 
 | | 0.1 | 0.2 before packing | **0.2 now** | Change from 0.1 |
 | :-- | --: | --: | --: | --: |
-| 30 million stars, whole sky | 787.5 MB | 840.6 MB | **727.6 MB** | -7.6% |
+| 30 million stars, part of the sky | 787.5 MB | 840.6 MB | **727.6 MB** | -7.6% |
 | Nine dense star fields, 135 million stars | 3,390.5 MB | 3,448.3 MB | **2,926.4 MB** | -13.7% |
 | Large Magellanic Cloud, 16.4 million stars | 406.8 MB | 413.6 MB | **349.9 MB** | -14.0% |
 | LMSys, 4 columns | 29.4 MB | 29.0 MB | **25.8 MB** | -12.3% |

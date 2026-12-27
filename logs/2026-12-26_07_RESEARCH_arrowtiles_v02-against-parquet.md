@@ -20,7 +20,7 @@ Is our own file format needed, or would a well-ordered Parquet file do the same?
 | :-- | --: | --: | --: |
 | LMSys, 2.8 million rows | **0.95** (Parquet a little faster) | 165.9 MB | 159.1 MB |
 | Gaia, nine dense places, 135 million stars | **1.15** (0.2 a little faster) | 2,926 MB | 2,976 MB |
-| Gaia, whole sky, 30 million stars | **1.08** | 728 MB | 755 MB |
+| Gaia, part of the sky, 30 million stars | **1.08** | 728 MB | 755 MB |
 | Full Gaia, first picture only (index of the right size) | **1.27** | not built | not built |
 
 **Correction, later the same day:** the Gaia value 1.15 holds only if the viewer reads Parquet's page indexes ahead of time, while the user looks at the first picture. I had left that time out. If it is counted, the value is **1.42**, still "close" but near the limit. LMSys does not change. A better Parquet layout was also found. See "Second round".
