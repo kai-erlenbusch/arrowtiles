@@ -27,7 +27,7 @@ One app that brings together the best of four tools:
 
 deepgraph adds many more dots, and one picture in which the map, the groups and the bars are the same dots moving.
 
-**The screen:** dots in the middle, columns on the left, small charts on the right, the table below, search and saved views on top.
+**The screen:** dots in the middle, columns on the left, small charts on the right, the table below, search and saved views on top. A chat can be opened when wanted.
 
 ## Three rules
 
@@ -114,6 +114,30 @@ Antigravity reviewed this plan on 2026-12-26. I checked its main points in a cop
 
 With the 250-tile limit, only 3.8 of those 11.3 million rows were drawn, and nothing said so. Picture: `logs/assets/2026-12-26_tile_limit_250_vs_all.png`
 
+## The chat
+
+Added on 2026-12-27. The owner approved adding this to the plan. Nothing has been built or tested.
+
+You can ask in plain words, and the picture answers. "Show me what makes Koala different" selects those dots, moves them and opens the explanation. It does not just write a paragraph.
+
+**One list of actions for the buttons and the chat:** group by, colour by, select, explain, show rows, run SQL, undo. We write them once, in the app. deepgraph gets no chat and no AI code (rule 1).
+
+**Base: the Vercel AI SDK.** This is not a choice against SQLRooms, because SQLRooms' chat is built on it.
+
+| Part | What it is | Use |
+| :-- | :-- | :-- |
+| Vercel AI SDK (`ai`, Apache-2.0) | Talks to the AI model and lets it call our actions. Works with many models | The base of the app's chat, with or without SQLRooms |
+| SQLRooms chat (`@sqlrooms/ai`, MIT) | A finished chat panel on that SDK, with tools to look up tables and run SQL | If step 5 chooses SQLRooms. It needs SQLRooms' own store and interface parts, so it is hard to take alone. It is on version 6 of the SDK, while version 7 is out. Three of the owner's other apps include it |
+| marimo's chat (`mo.ui.chat`) | A chat box in the notebook, run from Python | For the trial in step 3b |
+| MCP | Lets outside assistants, such as Claude Code, use the same actions. Embedding Atlas offers this | Later |
+
+**Four rules for the chat** (my proposal):
+
+1. Numbers come from DuckDB, never from the model, and the SQL can always be seen.
+2. Everything the chat does can be undone.
+3. It sends as little as possible. With an online model, the question, the column names and the query results leave the computer. Text from the rows stays out unless the user allows it. A model on the user's own computer must be possible too.
+4. The app works fully without the chat.
+
 ## The steps
 
 Each step ends with something you can try, and with a choice to go on or change course.
@@ -134,6 +158,12 @@ Each step ends with something you can try, and with a choice to go on or change 
 **3. Try it in a marimo notebook.** LMSys, with a column picker, two linked charts, the table, and "why is this group different?" for a bar or a circled clump.
 *Done when:* you have used it and said whether it feels right. This is the cheapest place to change the idea.
 
+**3b. Add the chat to that notebook.** Only after circling, grouping and "why is this group different?" work, because the chat can only use what is there.
+- Write the list of actions so that the buttons and the chat call the same ones.
+- Try it on about 20 questions with known answers (20 is my own guess), some of which the table cannot answer.
+
+*Done when:* the dots move to the right view for those questions; every number matches DuckDB; it says so when the table has no answer; undo works; and we have a record of exactly what was sent to the model.
+
 **4. The next file format (0.2), for any table, small or large.** It needs the owner's approval first. Everything stays in one file.
 - Download only the columns in use. With 39 columns, LMSys is 292 MB today, and a grouped view needs under 30 MB of it.
 - Accept anything DuckDB can read, and tables without a map, which open as bars.
@@ -142,7 +172,7 @@ Each step ends with something you can try, and with a choice to go on or change 
 *Done when:* a table we have never used opens with one command; grouping the full LMSys data downloads under 30 MB; and zooming into a Gaia bar shows the stars that belong there.
 
 **5. Put deepgraph inside a tiny SQLRooms app.** A short trial. SQLRooms already has file opening, panels, linked charts and AI chat.
-*Done when:* a chart filters the dots, the dots filter a chart, and we know the download size and start time. If it is too heavy or awkward, we build our own small app and borrow single pieces.
+*Done when:* a chart filters the dots, the dots filter a chart, and we know the download size and start time. If it is too heavy or awkward, we build our own small app and borrow single pieces. In that case the chat uses the Vercel AI SDK directly, with our own panel.
 
 **6. Build the app, one panel at a time:**
 1. Columns: drag one to group, colour or sort
@@ -151,10 +181,12 @@ Each step ends with something you can try, and with a choice to go on or change 
 4. Search, saved views and names for the clumps
 5. Compare two sets, such as training and test data
 6. Paint labels
+7. The chat panel, using the actions from step 3b. Then the same actions for outside assistants, through MCP
 
 ## Not tested yet
 
 - deepgraph inside SQLRooms.
+- Any chat: whether a notebook chat can move the dots, how well a model picks the right action, what it costs, and models on this computer.
 - Working out a new grouping live inside deepgraph.
 - The file with separate columns, and fetching tiles for a zoomed-in bar. The tile counts above are worked out, not loaded.
 - Giving each tile its own range of places, inside deepgraph.
