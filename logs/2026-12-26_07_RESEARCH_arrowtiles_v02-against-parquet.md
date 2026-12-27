@@ -23,6 +23,8 @@ Is our own file format needed, or would a well-ordered Parquet file do the same?
 | Gaia, whole sky, 30 million stars | **1.08** | 728 MB | 755 MB |
 | Full Gaia, first picture only (index of the right size) | **1.27** | not built | not built |
 
+**Correction, later the same day:** the Gaia value 1.15 holds only if the viewer reads Parquet's page indexes ahead of time, while the user looks at the first picture. I had left that time out. If it is counted, the value is **1.42**, still "close" but near the limit. LMSys does not change. A better Parquet layout was also found. See "Second round".
+
 Above 1 means 0.2 is faster. 1.5 or more would have been a clear win for 0.2, below 0.67 a clear win for Parquet. These limits are my own guess of what a person would notice.
 
 Our counts and sums of hidden rows also fit inside a normal Parquet file. DuckDB and PyArrow read the same rows from it as before. So it could still be one file.
@@ -89,7 +91,7 @@ There is no 0.2 or Parquet file of all stars. I built files with real rows for z
 | Parquet, tile order, 1 million rows per group | 1.02 s | 955 kB |
 | Parquet, 262,144 rows per group (COGP's default) | 1.53 s | 3,390 kB |
 
-Parquet reads its whole index first, so large files need large row groups. I did not time zooming with groups of 4 million rows.
+Parquet reads its whole index first, so large files need large row groups. Zooming with groups of 4 million rows was timed in the second round and is not slower.
 
 ## Counts and sums inside Parquet
 
@@ -102,14 +104,42 @@ Parquet readers find everything through the index at the end of the file. Bytes 
 
 Not tested: other tools, and programs that rewrite Parquet files. A rewrite would drop our part.
 
+## Second round
+
+A review of this test raised five objections. I checked those that can be measured, with new rules written first (12 to 16 below).
+
+| Objection | Result |
+| :-- | :-- |
+| COGP pages do not match our tiles, so counts and sums of hidden rows cannot be used | **Right about that layout.** A new layout avoids it: the tiles of 0.2 in the same order, sorted by place inside each tile. A tile is always loaded whole and exactly |
+| Tile order in Parquet is slower than 0.2 everywhere | Only when rows are sorted by brightness inside a tile, as in the first round. Sorted by place it beats 0.2 on LMSys |
+| Row groups of 4 million rows only move the cost into every zoom | **No.** The middle zoom takes 3,690 ms, against 3,681 ms with 1 million |
+| apache-arrow made 0.2 slow on LMSys | **No.** With the Arrow library deepgraph uses, the first picture takes 501 ms instead of 505 ms. Parquet needs about 1.6 MB of data for it, 0.2 about 2.0 MB |
+| Parquet read its page indexes off the clock | **Right, and it matters on Gaia:** 1.42 instead of 1.15. No change on LMSys |
+| My Parquet decoder cannot read 64-bit numbers or text | True. The columns in this test did not need it. A real reader needs more code |
+
+| Parquet / 0.2, slow connection | COGP order | **Whole tiles, sorted by place** |
+| :-- | --: | --: |
+| LMSys | 0.95 | **0.93** |
+| Gaia, 135 million stars, indexes read ahead | 1.13 | **1.15** |
+| Gaia, 135 million stars, all time counted | 1.41 | **1.42** |
+| Gaia, 30 million stars, indexes read ahead | 1.06 | **1.07** |
+| Gaia, 30 million stars, all time counted | 1.20 | **1.23** |
+| Full Gaia, first picture | 1.27 | **1.42** |
+
+Gaia files with 4 million rows per group. The new layout takes 159.0 MB for LMSys (0.2: 165.9), 2,962 MB for the 135 million stars (0.2: 2,926) and 721 MB for the 30 million (0.2: 728). The 0.2 files include the counts and sums, which would add 38.5 MB to the 30 million stars in Parquet.
+
+The own code of my test readers is about 9.6 kB for Parquet and 2.7 kB for 0.2, compressed, without Zstd and the Arrow library.
+
+**Also true, and against Parquet:** a copy of the file saved by another tool loses our counts and sums. deepgraph already reads the container that 0.2 uses, because 0.1 uses it too. The Rust builder has no Parquet writer yet.
+
 ## What I conclude
 
 My recommendation is to put the rows in Parquet and our counts and sums inside the same file, instead of finishing 0.2 as a format of its own.
 
 - **For it:** the data opens directly in DuckDB, Python, R and others. Speed and size are about the same. The part that looks new, the stored counts and sums, stays.
-- **Against it:** dense Gaia zooms take about 25% longer on a slow connection, and the start of full Gaia 0.8 instead of 0.6 seconds.
+- **Against it:** dense Gaia zooms take about 25% longer on a slow connection, the start of full Gaia about 0.9 instead of 0.6 seconds, and the first change of colour 0.11 instead of 0.06 seconds unless the indexes are read ahead.
 - **What it costs:** the 0.2 container and its packing would be replaced. Row order, counting, summing and most tests stay. deepgraph needs a Parquet reader instead of a 0.2 reader. It has neither today.
-- **Still open:** which of the two row orders. COGP order was faster on LMSys and about equal on Gaia, but its pages do not match our tiles.
+- **Row order:** settled by the second round. Keep whole tiles, and sort by place inside a tile.
 
 ## How it was measured
 
@@ -147,3 +177,11 @@ The scripts and raw numbers are in `logs/assets/parquet_test/`, which is not in 
 11. After the first trial, in favour of Parquet: after the first picture, its reader looks up where all other columns are, outside the measured time.
 
 Rules 1 to 8 were written before any measurement, 9 before any timing, 10 and 11 where they say.
+
+### Second round
+
+12. The 0.2 reader uses @uwdata/flechette, as deepgraph does, instead of apache-arrow.
+13. Everything is timed twice: with Parquet reading its page indexes off the clock (rule 11), and without that.
+14. New Parquet layout "place": the tiles of 0.2 in the same order, but inside a tile sorted by place. A tile is then always loaded whole and exactly, as our counts and sums need.
+15. Gaia with groups of 4 million rows is also timed for zooming. The same file layout must be used for the zooms and for the start of full Gaia.
+16. The limits of rule 6 stay.
