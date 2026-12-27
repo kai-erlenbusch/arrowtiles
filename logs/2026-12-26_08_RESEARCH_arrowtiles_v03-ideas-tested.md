@@ -44,7 +44,7 @@ Share of the rows in tiles at level 3 and deeper that would not be downloaded, L
 ## Text
 
 - The mean text is 529 bytes (median 207, 99% under 2,605), not 1,572.
-- Zstd in pieces of 64 kB: 33% of the raw size, about 496 MB for all of LMSys, 21 kB per click.
+- Zstd in pieces of 64 kB: 33% of the raw size, about 496 MB for all of LMSys, 21 kB per click. **Corrected in log `2026-12-26_09`:** in the order of the tiles it is 554 MB and 24 kB per click.
 - FSST: 58%, about 879 MB. Measured with DuckDB's FSST, which refuses long texts, so they were cut into pieces of 500 letters.
 
 ## White dwarfs and the HR diagram
