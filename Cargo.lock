@@ -283,6 +283,7 @@ dependencies = [
  "base64",
  "fast_hilbert",
  "flate2",
+ "libm",
  "log",
  "pmtiles",
  "pyo3",

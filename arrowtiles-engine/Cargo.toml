@@ -24,6 +24,8 @@ rayon = "1.10"
 log = "0.4"
 anyhow = "1.0.103"
 zstd = "0.13"
+# The same powers of ten on every operating system, for the stored sums of v0.2
+libm = "0.2"
 # Not used directly: fixes the gzip code pmtiles uses for the archive header, so that rebuilding
 # the same data gives the same bytes whatever other crates are present.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

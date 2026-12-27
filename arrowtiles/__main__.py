@@ -14,7 +14,9 @@ from arrowtiles.builder import (
     DEFAULT_NOMINAL_MAX_ZOOM,
     DEFAULT_RANDOM_SEED,
     DEFAULT_TILE_CAPACITY,
+    FORMAT_VERSIONS,
     REPEATED_ROWS_CHOICES,
+    SPEC_VERSION,
     build_gaia,
     build_generic,
 )
@@ -49,6 +51,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
             memory_limit=args.memory_limit,
             temp_dir=args.temp_dir,
             threads=args.threads,
+            format_version=args.format,
+            area=args.area,
         )
     else:
         if not args.x_col or not args.y_col:
@@ -82,6 +86,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
             memory_limit=args.memory_limit,
             temp_dir=args.temp_dir,
             threads=args.threads,
+            format_version=args.format,
+            area=args.area,
             custom_config=args.config,
         )
 
@@ -140,7 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
-    p_build = sub.add_parser("build", help="Build a v0.1 .arrowtiles archive")
+    p_build = sub.add_parser("build", help="Build an .arrowtiles archive")
     p_build.add_argument("--input", required=True, help="Input Parquet file or glob")
     p_build.add_argument("--output", required=True, help="Output .arrowtiles path")
     p_build.add_argument("--preset", choices=["gaia"], default=None, help="Named dataset preset")
@@ -199,6 +205,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=REPEATED_ROWS_CHOICES,
         default="warn",
         help="Rows equal to another in every source column, stored or not: warn (default), drop, error or keep (no check)",
+    )
+    p_build.add_argument(
+        "--format",
+        choices=FORMAT_VERSIONS,
+        default=SPEC_VERSION,
+        help="Archive format: 0.1 (default), or the 0.2 draft with separate columns and group counts",
+    )
+    p_build.add_argument(
+        "--area",
+        default=None,
+        help="Counts and sums of the rows below each tile, with --format 0.2: none (default), auto (default "
+        "for --preset gaia), or JSON as in SPEC.md section 7.5 without lane numbers",
     )
     p_build.add_argument("--memory-limit", default="40GB")
     p_build.add_argument("--temp-dir", default=None)

@@ -1,6 +1,6 @@
 # ArrowTiles Format Specification (`v0.1`, draft `v0.2`)
 
-**Status:** `v0.1` (2026-11-21). `v0.2` is a **draft** (2026-12-26): the Python reader and validator implement it, the builder still writes `v0.1`.  
+**Status:** `v0.1` (2026-11-21). `v0.2` is a **draft** (2026-12-26): the Python reader and validator implement it, and the builder writes it with `--format 0.2`. The default is still `v0.1`.  
 **License:** Apache License 2.0 (see [`../LICENSE`](../LICENSE)).  
 **Media Type Profile:** PMTiles v3 (`TileType = Unknown`, `TileCompression = Zstd`) with schema-stripped Apache Arrow IPC `RecordBatch` payloads.
 
@@ -184,7 +184,7 @@ For each tile, a grid of small cells with the number of rows in each cell and th
    - `cell: UInt16`, not null.
    - `n: UInt32`, not null, at least `1`: rows in the cell.
 5. **Sum lanes** (`"lane"` of a sum). The same rows in the same order as the grid lane. The columns used must be numeric and stored in the archive. A value is *missing* if it is null, `NaN` or infinite.
-   - `sum: Float32` or `Float64`, not null: $\sum w \cdot v$ over the rows where `"column"` and the weight are not missing. Without `"column"`, $v = 1$. Without `"weight"`, $w = 1$. Writers add up in `Float64` and round once.
+   - `sum: Float32` or `Float64`, not null: $\sum w \cdot v$ over the rows where `"column"` and the weight are not missing. Without `"column"`, $v = 1$. Without `"weight"`, $w = 1$. Writers add up in `Float64` and round once. The result **MUST NOT** depend on the order of the input rows: for example, add tile by tile in the order of the archive. Use `Float64` for `sum` if a sum may be too large or a weight too small for `Float32`.
    - `n: UInt32`: the number of those rows. Required if any stored row is missing one of them. If it is left out, no row is, and the grid's `n` holds.
    - `weight`, same type as `sum`: $\sum w$ over those rows. Only for sums with both `"column"` and `"weight"`, and required there unless no stored row is missing `"column"` and the grid also has the sum of the same weight without a column. Dividing by the weight of rows that have no value would pull averages towards zero.
 6. **Weights** are `{"column": c}` ($w$ = the value) or `{"column": c, "pow10": k}` ($w = 10^{k \cdot \text{value}}$). They are measurements, such as light from a magnitude. Display choices (brightness curves, limits, colours) **MUST NOT** be stored.
@@ -210,6 +210,8 @@ For each tile, a grid of small cells with the number of rows in each cell and th
 - `n: UInt32`, at least `1`: rows of this group stored **in this tile itself**, not below it.
 
 Rows are sorted by `tile`, then `code`, with null last. The groups of any set of tiles, loaded or not, are the sum over those tiles.
+
+A viewer reads the piece in one go, so writers **SHOULD** leave the lane out for a column that needs more than about 8 million rows here, and store only its `"counts"` below.
 
 `"stats"` of a categorical column **SHOULD** also have `"counts"`: one whole number per entry of `"categories"`, the rows of that group in the whole table. The counts and `null_count` add up to `total_rows`. Charts can then be drawn before any piece arrives.
 

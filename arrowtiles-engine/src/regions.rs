@@ -3,6 +3,7 @@
 //! 1. `scatter_regions` splits the input into quadtree regions on disk.
 //! 2. `pack_regions` decides which rows the tiles above the regions keep, then builds every
 //!    region on its own, in parallel, and writes compressed tiles to `tiles.bin`.
+//!    For v0.2, `summaries.rs` cuts the tiles into lanes and adds counts and sums.
 //! 3. `ArrowTilesPacker::append_tiles` copies those tiles into the archive in tile order.
 //!
 //! The rule is unchanged: in priority order, each row takes the first free place from zoom 0
@@ -32,6 +33,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
+use crate::summaries::{Format2, LANE_STEP};
 use crate::{
     build_rayon_pool, compress_tile, export_schema_for, take_ffi_stream, PackedTile, COARSE_MAX_Z,
     MAX_SPILL_ZOOM, RESERVED_OUTPUT_COLUMNS,
@@ -1091,12 +1093,31 @@ struct TopRows<V> {
     rows: Vec<(u64, Key<V>, u32)>,
 }
 
+/// A compressed tile on disk, or in v0.2 one piece of it
 #[derive(Clone, Copy)]
-struct TileEntry {
-    tid: u64,
-    rows: u32,
-    offset: u64,
-    len: u32,
+pub struct TileEntry {
+    pub id: u64,
+    pub rows: u32,
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// Reads at a position. Several threads may use the same file.
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)?;
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            match std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], at)? {
+                0 => bail!("Unexpected end of file"),
+                n => done += n,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compressed tiles waiting on disk to be copied into the archive in order.
@@ -1115,6 +1136,11 @@ pub struct PackedTiles {
     /// NULLs in rows that were dropped as repeats, by column
     #[pyo3(get)]
     dropped_nulls: HashMap<String, u64>,
+    /// v0.2: `lanes`, `area` and `groups` of the metadata, and `counts` for its stats, as JSON
+    #[pyo3(get)]
+    v02_metadata: Option<String>,
+    /// Lanes that hold rows of the table. The others hold counts and sums.
+    pub column_lanes: u64,
 }
 
 impl PackedTiles {
@@ -1129,23 +1155,23 @@ impl PackedTiles {
             buf.resize(e.len as usize, 0);
             file.read_exact(&mut buf)?;
             at = e.offset + e.len as u64;
-            f(e.tid, e.rows, &buf)?;
+            f(e.id, e.rows, &buf)?;
         }
         Ok(())
     }
 }
 
-struct TileSink {
+pub struct TileSink {
     file: BufWriter<File>,
     offset: u64,
     entries: Vec<TileEntry>,
 }
 
 impl TileSink {
-    fn write(&mut self, (tid, rows, bytes): PackedTile) -> Result<()> {
+    pub fn write(&mut self, (id, rows, bytes): PackedTile) -> Result<()> {
         self.file.write_all(&bytes)?;
         self.entries.push(TileEntry {
-            tid,
+            id,
             rows,
             offset: self.offset,
             len: bytes.len() as u32,
@@ -1170,25 +1196,23 @@ fn tile_schema(stored: &Schema) -> Result<Arc<Schema>> {
     export_schema_for(&Schema::new(fields))
 }
 
-/// Builds and compresses one tile from rows already in drawing order.
+/// Builds one tile from rows already in drawing order.
 fn build_tile(
     schema: &Arc<Schema>,
     batches: &[&RecordBatch],
     picks: &[(usize, usize)],
     x: Vec<u16>,
     y: Vec<u16>,
-    max_rows: u32,
-    tid: u64,
-) -> Result<PackedTile> {
+    z: u8,
+) -> Result<RecordBatch> {
     let mut cols = gather_columns(batches, picks)?;
     let places: [ArrayRef; 3] = [
         Arc::new(UInt16Array::from(x)),
         Arc::new(UInt16Array::from(y)),
-        Arc::new(UInt8Array::from(vec![zoom_of(tid); picks.len()])),
+        Arc::new(UInt8Array::from(vec![z; picks.len()])),
     ];
     cols.splice(1..1, places);
-    let batch = RecordBatch::try_new(schema.clone(), cols)?;
-    compress_tile(schema, batch, tid, max_rows)
+    Ok(RecordBatch::try_new(schema.clone(), cols)?)
 }
 
 fn zoom_of(tid: u64) -> u8 {
@@ -1203,6 +1227,8 @@ struct Build<'a, V> {
     rules: Rules,
     max_rows: u32,
     schema: Arc<Schema>,
+    /// `None` for v0.1
+    lanes: Option<&'a Format2>,
     top: &'a Settled<V>,
     sink: &'a Mutex<TileSink>,
     top_rows: &'a Mutex<Vec<TopRows<V>>>,
@@ -1211,6 +1237,16 @@ struct Build<'a, V> {
 }
 
 impl<V: KeyValue> Build<'_, V> {
+    /// Compresses a finished tile, whole or as one piece per lane, and writes it to disk.
+    fn write(&self, batch: RecordBatch, tid: u64) -> Result<()> {
+        let pieces = match self.lanes {
+            None => vec![compress_tile(&self.schema, batch, tid, self.max_rows)?],
+            Some(lanes) => lanes.pack(&batch, tid, self.max_rows)?,
+        };
+        let mut sink = self.sink.lock().unwrap();
+        pieces.into_iter().try_for_each(|p| sink.write(p))
+    }
+
     fn region(&self, region: RegionInfo, repeats: &[u32]) -> Result<()> {
         let (kp, rp) = region_paths(self.dir, region.0, region.1);
         let k: KeyRows<V> = load_keys(&kp, region.2 as usize, self.rules.descending)?;
@@ -1306,8 +1342,7 @@ impl<V: KeyValue> Build<'_, V> {
                 xs.push(quantize(lx));
                 ys.push(quantize(ly));
             }
-            let tile = build_tile(&self.schema, &refs, &picks, xs, ys, self.max_rows, tid)?;
-            self.sink.lock().unwrap().write(tile)
+            self.write(build_tile(&self.schema, &refs, &picks, xs, ys, z)?, tid)
         })?;
         if self.remove_inputs {
             std::fs::remove_file(kp)?;
@@ -1329,8 +1364,7 @@ impl<V: KeyValue> Build<'_, V> {
         tiles.into_par_iter().try_for_each(|rows| {
             let tid = rows[0].0;
             let picks: Vec<_> = rows.iter().map(|r| (r.2, r.3 as usize)).collect();
-            let tile = compress_tile(&self.schema, gather(&batches, &picks)?, tid, self.max_rows)?;
-            self.sink.lock().unwrap().write(tile)
+            self.write(gather(&batches, &picks)?, tid)
         })
     }
 }
@@ -1373,6 +1407,7 @@ fn pack_typed<V: KeyValue>(
     compare: &Bound<'_, PyAny>,
     budget: u64,
     remove_inputs: bool,
+    v02: &Option<V02Options>,
 ) -> Result<PackedTiles> {
     // 2a. Which rows the tiles above the regions keep, and which rows look the same
     let (check, dropping) = (repeated != "keep", repeated == "drop");
@@ -1464,6 +1499,13 @@ fn pack_typed<V: KeyValue>(
     // 2b. Build every region
     let (_, rp) = region_paths(dir, regions[0].0, regions[0].1);
     let stored = StreamReader::try_new(BufReader::new(File::open(rp)?), None)?.schema();
+    let schema = tile_schema(&stored)?;
+    let lanes = match v02 {
+        None => None,
+        Some((area, groups, max_group_rows)) => {
+            Some(Format2::new(&schema, area.as_deref(), groups, *max_group_rows)?)
+        }
+    };
     let path = dir.join("tiles.bin");
     let sink = Mutex::new(TileSink {
         file: BufWriter::with_capacity(1 << 20, File::create(&path)?),
@@ -1480,7 +1522,8 @@ fn pack_typed<V: KeyValue>(
         } else {
             rules.leaf_cap as u32
         },
-        schema: tile_schema(&stored)?,
+        schema,
+        lanes: lanes.as_ref(),
         top: &top,
         sink: &sink,
         top_rows: &top_rows,
@@ -1498,29 +1541,48 @@ fn pack_typed<V: KeyValue>(
 
     let mut sink = sink.into_inner().unwrap();
     sink.file.flush()?;
-    let mut entries = sink.entries;
-    entries.sort_unstable_by_key(|e| e.tid);
-    let deepest = entries.iter().filter(|e| zoom_of(e.tid) == MAX_SPILL_ZOOM);
-    Ok(PackedTiles {
+    let mut entries = std::mem::take(&mut sink.entries);
+    entries.sort_unstable_by_key(|e| e.id);
+    let tiles = &entries[..entries.partition_point(|e| e.id < LANE_STEP)];
+    let deepest = tiles.iter().filter(|e| zoom_of(e.id) == MAX_SPILL_ZOOM);
+    let mut packed = PackedTiles {
         path,
-        max_zoom: entries.last().map_or(0, |e| zoom_of(e.tid)),
+        max_zoom: tiles.last().map_or(0, |e| zoom_of(e.id)),
         max_rows_deepest: deepest.map(|e| e.rows).max().unwrap_or(0),
-        total_rows: entries.iter().map(|e| e.rows as u64).sum(),
+        total_rows: tiles.iter().map(|e| e.rows as u64).sum(),
         repeated_rows,
         dropped_nulls: dropped_nulls.into_inner().unwrap(),
+        v02_metadata: None,
+        column_lanes: lanes.as_ref().map_or(1, |l| l.column_lanes()),
         entries,
-    })
+    };
+    if let Some(lanes) = lanes {
+        let threads = pool.current_num_threads();
+        let meta = py.allow_threads(|| {
+            pool.install(|| lanes.finish(&packed.path, &packed.entries, &mut sink, budget, threads))
+        })?;
+        packed.v02_metadata = Some(meta);
+        sink.file.flush()?;
+        packed.entries.append(&mut sink.entries);
+        packed.entries.sort_unstable_by_key(|e| e.id);
+    }
+    Ok(packed)
 }
+
+/// v0.2 only: `metadata.area` without lane numbers as JSON, the columns to count by group, and the
+/// most rows such a count may have
+type V02Options = (Option<String>, Vec<String>, usize);
 
 /// Step 2. `repeated` says what to do with rows equal in position and every column:
 /// "warn" counts them, "drop" keeps one of each, "error" stops, "keep" skips the check.
 /// `compare(rows, answer)` settles which look-alike rows are equal in the source. It reads
 /// `(grp, row_id)` from the first Arrow file and writes the ids of the repeats to the second.
+/// `v02` makes v0.2 tiles; without it they are v0.1.
 #[pyfunction]
 #[pyo3(signature = (
     dir, regions, sampling, nominal_max_zoom, tile_capacity, max_tile_rows, grid_size,
     allow_oversize_leaves, descending, repeated, compare, memory_budget, remove_inputs,
-    rayon_threads=None
+    rayon_threads=None, v02=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn pack_regions(
@@ -1539,6 +1601,7 @@ pub fn pack_regions(
     memory_budget: u64,
     remove_inputs: bool,
     rayon_threads: Option<usize>,
+    v02: Option<V02Options>,
 ) -> PyResult<PackedTiles> {
     let run = || -> Result<PackedTiles> {
         let even = match sampling.as_str() {
@@ -1572,11 +1635,11 @@ pub fn pack_regions(
         let args = (&pool, dir.as_path(), regions.as_slice());
         if fits_u64(schema.field(3).data_type()) {
             pack_typed::<u64>(
-                py, args.0, args.1, args.2, rules, &repeated, &compare, memory_budget, remove_inputs,
+                py, args.0, args.1, args.2, rules, &repeated, &compare, memory_budget, remove_inputs, &v02,
             )
         } else {
             pack_typed::<Box<[u8]>>(
-                py, args.0, args.1, args.2, rules, &repeated, &compare, memory_budget, remove_inputs,
+                py, args.0, args.1, args.2, rules, &repeated, &compare, memory_budget, remove_inputs, &v02,
             )
         }
     };

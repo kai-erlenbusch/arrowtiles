@@ -38,7 +38,8 @@ arrowtiles/
 arrowtiles-engine/
 ├── Cargo.toml               # `arrowtiles_core` PyO3 cdylib (`arrow`, `parquet`, `pmtiles`, `fast_hilbert`, `rayon`, `zstd`)
 ├── src/lib.rs               # Tile compression + PMTiles archive writer
-└── src/regions.rs           # Region-by-region build: scatter, top tiles, region tiles, repeated rows
+├── src/regions.rs           # Region-by-region build: scatter, top tiles, region tiles, repeated rows
+└── src/summaries.rs         # Draft v0.2: one lane per column, rows per group, counts and sums per area
 docs/
 ├── SPEC.md                  # Canonical wire-format specification (v0.1; §7 is the v0.2 draft)
 ├── BENCHMARK_parquet_vs_arrowtiles.md  # HTTP Range & browser decode benchmarks vs. GeoParquet/Parquet
@@ -54,8 +55,9 @@ tests/                       # Pytest unit, determinism, completeness & spec-gat
 ## 4. Wire-Format, Determinism & Security Invariants (`docs/SPEC.md`)
 
 1. **Forward/Backward Version & Feature Gates (`SPEC.md` §1 & §6.4):**
-   - While `major == 0`, readers and validators **must** reject any `minor` above the highest they implement. Python reader and validator: `"0.2"` (draft, SPEC §7) accepted, `"0.3"` rejected. The builder writes `"0.1"`, and deepgraph rejects `"0.2"` until its loader supports it.
-   - v0.2 counts, sums and cells **must** be computed from the stored values, never the source values (SPEC §7.3).
+   - While `major == 0`, readers and validators **must** reject any `minor` above the highest they implement. Python reader and validator: `"0.2"` (draft, SPEC §7) accepted, `"0.3"` rejected. The builder writes `"0.1"` by default and `"0.2"` with `--format 0.2`, and deepgraph rejects `"0.2"` until its loader supports it.
+   - v0.2 counts, sums and cells **must** be computed from the stored values, never the source values (SPEC §7.3). `arrowtiles-engine/src/summaries.rs` reads them back from the finished tiles and always adds in the same order. Do not add up in the order in which threads finish.
+   - Changes for v0.2 **must not** change the bytes of a v0.1 build.
    - `"tiling"` defaults to `"quadtree-2d"` when omitted; unknown tiling identifiers **must** be rejected.
    - `"required_features"` (`string[]`, `[]` or omitted in `v0.1`) **must** reject non-array values or any unrecognized feature string.
    - Archives lacking both `"format"` and `"version"` open in `v0.0` legacy compatibility mode with a clear warning.

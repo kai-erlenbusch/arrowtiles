@@ -18,8 +18,14 @@ import duckdb
 import pyarrow as pa
 import pyarrow.cffi as pc
 
+from arrowtiles._pieces import MAX_LANES
+
 SPEC_FORMAT = "arrowtiles"
 SPEC_VERSION = "0.1"
+SPEC_VERSION_LANES = "0.2"  # Draft (SPEC.md §7): separate columns, group counts, sums per area
+FORMAT_VERSIONS = (SPEC_VERSION, SPEC_VERSION_LANES)
+# Viewers read the rows per group and tile of a column in one go: at most about 8 MiB
+MAX_GROUP_ROWS = 1 << 23
 SPEC_TILING = "quadtree-2d"
 DEFAULT_TILE_CAPACITY = 25_000
 DEFAULT_GAIA_TILE_CAPACITY = 100_000
@@ -92,6 +98,9 @@ RESERVED_METADATA_KEYS = frozenset(
     }
 )
 
+# Free for custom use in v0.1
+V02_METADATA_KEYS = frozenset({"lanes", "area", "groups", "block_rows"})
+
 DUCKDB_INTEGER_TYPES = frozenset(
     {
         "TINYINT",
@@ -110,6 +119,9 @@ DUCKDB_INTEGER_TYPES = frozenset(
 DUCKDB_NUMERIC_TYPES = DUCKDB_INTEGER_TYPES | frozenset(
     {"FLOAT", "REAL", "DOUBLE", "DECIMAL", "NUMERIC"}
 )
+
+# Types that can be added up in the sums of v0.2: whole numbers and floats in Arrow too
+_SUMMABLE_TYPES = (DUCKDB_INTEGER_TYPES - {"HUGEINT"}) | {"FLOAT", "REAL", "DOUBLE"}
 
 DUCKDB_TEMPORAL_TYPES = frozenset(
     {
@@ -172,6 +184,130 @@ def parse_strict_json_object(raw_json: str, label: str = "JSON") -> dict[str, An
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} must be a JSON object, got {type(parsed).__name__}")
     return parsed
+
+
+_GAIA_LIGHT = {"column": "phot_g_mean_mag", "pow10": -0.4}
+GAIA_AREA: dict[str, Any] = {
+    "cells": 32,
+    "grids": [
+        {"sums": [{"name": "teff_gspphot", "column": "teff_gspphot"}]},
+        {
+            "split": {"column": "phot_g_mean_mag", "step": 2},
+            "sums": [
+                {"name": "flux_g", "weight": _GAIA_LIGHT},
+                {"name": "flux_g*bp_rp", "column": "bp_rp", "weight": _GAIA_LIGHT},
+            ],
+        },
+    ],
+}
+
+
+def _area_option(
+    area: str | dict[str, Any] | None, format_version: str, default: str
+) -> str | dict[str, Any] | None:
+    """Settle the `area` option: "auto", sums as in SPEC.md §7.5, or `None` for no sums."""
+    if format_version not in FORMAT_VERSIONS:
+        raise ValueError(f"format_version must be one of {FORMAT_VERSIONS}, got {format_version!r}")
+    if area is None:
+        area = default if format_version == SPEC_VERSION_LANES else "none"
+    if isinstance(area, str) and area not in ("auto", "none"):
+        area = parse_strict_json_object(area, label="area")
+    if area != "none" and format_version != SPEC_VERSION_LANES:
+        raise ValueError(f"area needs format_version '{SPEC_VERSION_LANES}' (--format {SPEC_VERSION_LANES})")
+    return None if area == "none" else area
+
+
+def _check_lane_count(count: int) -> None:
+    if count > MAX_LANES:
+        raise ValueError(
+            f"This table needs {count:,} lanes, and format 0.2 allows {MAX_LANES:,}. Store fewer columns."
+        )
+
+
+def _check_area(
+    area: dict[str, Any], numbers: set[str], stats: dict[str, dict[str, Any]], total_rows: int
+) -> dict[str, Any]:
+    """Check `area` before the long work starts, and return it without lane numbers.
+
+    `numbers` are the stored columns that can be added up. The engine checks the limits again on
+    the stored values.
+    """
+
+    def known(obj: Any, keys: set[str], label: str) -> dict[str, Any]:
+        if not isinstance(obj, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        if unknown := sorted(set(obj) - keys - {"lane"}):  # The builder numbers the lanes itself
+            raise ValueError(f"{label} has unknown key(s): {', '.join(map(str, unknown))}")
+        return {k: v for k, v in obj.items() if k != "lane" and v is not None}
+
+    def items(obj: dict[str, Any], key: str, label: str) -> list[Any]:
+        if not isinstance(obj.get(key, []), list):
+            raise ValueError(f"{label}.{key} must be a list")
+        return obj.get(key, [])
+
+    def column(obj: dict[str, Any], label: str) -> str:
+        name = obj.get("column")
+        if not isinstance(name, str) or name not in numbers:
+            raise ValueError(f"{label}: {name!r} is not a stored numeric column")
+        return name
+
+    def number(obj: dict[str, Any], key: str, label: str) -> float:
+        v = obj.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise ValueError(f"{label}.{key} must be a number")
+        if float(f"{v:.15g}") != v:  # Readers in other languages may read more digits differently
+            raise ValueError(f"{label}.{key} may have at most 15 digits, got {v!r}")
+        return float(v)
+
+    def ends(name: str) -> list[float]:
+        stat = stats.get(name, {})
+        return [float(stat[e]) for e in ("min", "max") if e in stat]
+
+    out = known(area, {"cells", "grids"}, "area")
+    cells = out.setdefault("cells", GAIA_AREA["cells"])
+    if type(cells) is not int or not 2 <= cells <= 256 or cells & (cells - 1):
+        raise ValueError(f"area.cells must be a power of 2 from 2 to 256, got {cells!r}")
+    grids = []
+    for i, raw_grid in enumerate(items(out, "grids", "area")):
+        label = f"area.grids[{i}]"
+        grid = known(raw_grid, {"split", "sums"}, label)
+        if "split" in grid:
+            split = grid["split"] = known(grid["split"], {"column", "step"}, f"{label}.split")
+            name, step = column(split, f"{label}.split"), number(split, "step", f"{label}.split")
+            if step <= 0:
+                raise ValueError(f"{label}.split.step must be above 0")
+            for end in ends(name):
+                if not -32768 <= end / step < 32768:
+                    raise ValueError(
+                        f"{label}.split: step {split['step']} is too small, value {end} of "
+                        f"'{name}' does not fit in an Int16 range"
+                    )
+        sums, names = [], set()
+        for raw_sum in items(grid, "sums", label):
+            item = known(raw_sum, {"name", "column", "weight"}, f"{label}.sums")
+            name = item.get("name")
+            if not isinstance(name, str) or not name or name in names:
+                raise ValueError(f"{label}.sums need a unique 'name', got {name!r}")
+            names.add(name)
+            label_s = f"{label} sum '{name}'"
+            if "column" not in item and "weight" not in item:
+                raise ValueError(f"{label_s} needs a 'column', a 'weight' or both")
+            largest = max(map(abs, ends(column(item, label_s))), default=0.0) if "column" in item else 1.0
+            if "weight" in item:
+                weight = item["weight"] = known(item["weight"], {"column", "pow10"}, f"{label_s} weight")
+                values = ends(column(weight, f"{label_s} weight"))
+                if "pow10" in weight:
+                    power = number(weight, "pow10", f"{label_s} weight")
+                    values = [10.0 ** min(power * v, 308.0) if power * v < 308 else math.inf for v in values]
+                heaviest = max(map(abs, values), default=0.0)
+                largest = max(largest, 1.0) * heaviest
+            if not math.isfinite(largest * total_rows):
+                raise ValueError(f"{label_s} becomes too large for a Float64")
+            sums.append(item)
+        grids.append({**grid, "sums": sums})
+    if not grids:
+        raise ValueError("area.grids must be a non-empty list")
+    return {"cells": cells, "grids": grids}
 
 
 def _load_core_module():
@@ -526,6 +662,9 @@ class ArrowTilesBuilder:
         view: dict[str, Any] | None = None,
         dropped_columns: list[str] | None = None,
         pre_dropped_rows: int = 0,
+        format_version: str = SPEC_VERSION,
+        area: dict[str, Any] | None = None,
+        _max_group_rows: int = MAX_GROUP_ROWS,
         _prevalidated_counts: tuple[int, int] | None = None,
         _source_fingerprint: Any = None,
         _pass1_only: bool = False,
@@ -539,7 +678,15 @@ class ArrowTilesBuilder:
         `repeated_rows` covers rows equal in every column of the source except the row id, whether
         or not a column is stored in the archive: "warn" reports them, "drop" keeps one of each,
         "error" stops, "keep" skips the check.
+
+        `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds the rows
+        per group of each categorical column. `area` adds counts and sums per area, in the form of
+        SPEC.md §7.5 without lane numbers.
         """
+        area = _area_option(area, format_version, "none")
+        if area == "auto":
+            raise ValueError("area='auto' is only for build_generic() and build_gaia()")
+        lanes = format_version == SPEC_VERSION_LANES
         if self.con is None:
             raise RuntimeError("ArrowTilesBuilder connection is already closed")
 
@@ -592,7 +739,8 @@ class ArrowTilesBuilder:
         normalized_custom_metadata: str | None = None
         if custom_metadata is not None and custom_metadata.strip():
             parsed_custom = parse_strict_json_object(custom_metadata, label="custom_metadata")
-            colliding_keys = sorted(RESERVED_METADATA_KEYS.intersection(parsed_custom.keys()))
+            reserved = RESERVED_METADATA_KEYS | (V02_METADATA_KEYS if lanes else frozenset())
+            colliding_keys = sorted(reserved.intersection(parsed_custom.keys()))
             if colliding_keys:
                 raise ValueError(
                     f"custom_metadata contains reserved ArrowTiles key(s): {', '.join(colliding_keys)}"
@@ -696,6 +844,8 @@ class ArrowTilesBuilder:
             for col in col_order
             if col != id_col and col not in internal_xy and not col.startswith("__at_")
         ]
+        if lanes:  # Before the statistics, which are slow for very wide tables
+            _check_lane_count(2 + len(source_col_types_for_stats))
 
         finite_pred = (
             f"src.{q_x} IS NOT NULL AND src.{q_y} IS NOT NULL "
@@ -769,6 +919,21 @@ class ArrowTilesBuilder:
             else:
                 select_exprs.append(f"src.{qc} AS {qc}")
                 retained_col_types.append((col, schema_map[col]))
+
+        group_cols: list[str] = []
+        if lanes:
+            stats_type = {c: s.get("type") for c, s in computed_stats.items()}
+            group_cols = [c for c in cat_cols if stats_type.get(c) == "categorical"]
+            if area is not None:
+                numbers = {
+                    c
+                    for c, t in retained_col_types
+                    if c not in cat_cols and self._base_duckdb_type(t) in _SUMMABLE_TYPES
+                }
+                area = _check_area(area, numbers, computed_stats, _valid_in)
+            grids = area["grids"] if area is not None else []
+            lane_count = 2 + len(retained_col_types) + len(group_cols)
+            _check_lane_count(lane_count + sum(1 + len(g["sums"]) for g in grids))
 
         select_exprs.append(f"CAST(src.{q_x} AS DOUBLE) AS \"__at_x_norm\"")
         select_exprs.append(f"CAST(src.{q_y} AS DOUBLE) AS \"__at_y_norm\"")
@@ -927,6 +1092,9 @@ class ArrowTilesBuilder:
             memory_budget,
             not self._explicit_temp_dir,  # A resume needs the region files
             self.total_threads,
+            (json.dumps(area, allow_nan=False) if area is not None else None, group_cols, int(_max_group_rows))
+            if lanes
+            else None,
         )
         if tiles.repeated_rows:
             if repeated_rows == "drop":
@@ -952,7 +1120,7 @@ class ArrowTilesBuilder:
 
         spec_metadata: dict[str, Any] = {
             "format": SPEC_FORMAT,
-            "version": SPEC_VERSION,
+            "version": format_version,
             "tiling": SPEC_TILING,
             "bounds": {
                 "min_x": float(bounds_meta["min_x"]),
@@ -973,6 +1141,20 @@ class ArrowTilesBuilder:
         }
         if view:
             spec_metadata["view"] = view
+        if lanes:
+            v02_metadata = json.loads(tiles.v02_metadata)
+            counts = v02_metadata.pop("counts")
+            if left_out := [c for c in group_cols if c not in v02_metadata.get("groups", {})]:
+                print(
+                    f"[ArrowTiles] Warning: no rows per group and tile for {', '.join(map(repr, left_out))}: too many "
+                    f"groups for this many tiles. The counts for the whole table are stored.",
+                    flush=True,
+                )
+            spec_metadata |= {"required_features": ["lanes"], **v02_metadata}
+            spec_metadata["stats"] = {
+                c: s if c not in counts else {**s, "counts": counts[c] + [0] * (len(s["categories"]) - len(counts[c]))}
+                for c, s in computed_stats.items()
+            }
 
         spec_metadata_json = json.dumps(spec_metadata, allow_nan=False, sort_keys=True)
 
@@ -1013,7 +1195,8 @@ class ArrowTilesBuilder:
         if int(packed_rows) != expected_rows:
             raise RuntimeError(f"Packed {packed_rows} rows, expected {expected_rows}")
 
-        if int(overview_z0_2_bytes) > OVERVIEW_Z0_2_WARN_BYTES:
+        # In v0.2 a viewer downloads only the columns it draws
+        if int(overview_z0_2_bytes) > OVERVIEW_Z0_2_WARN_BYTES and not lanes:
             ov_mib = int(overview_z0_2_bytes) / (1024.0 * 1024.0)
             print(
                 f"[ArrowTiles] Warning: Z=0..2 overview tiles total {ov_mib:.2f} MiB "
@@ -1144,9 +1327,18 @@ def build_generic(
     threads: int | None = None,
     custom_config: str | None = None,
     show_progress: bool = True,
+    format_version: str = SPEC_VERSION,
+    area: str | dict[str, Any] | None = None,
     _pass1_only: bool = False,
 ) -> dict[str, Any]:
-    """Build a spec-compliant v0.1 .arrowtiles archive from Parquet file(s) or glob."""
+    """Build a spec-compliant .arrowtiles archive from Parquet file(s) or glob.
+
+    `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds the rows per
+    group. `area` then adds counts and sums of the rows below each tile: "none" (default), "auto"
+    (the row count, and the sum of the default colour column if it is a number), or your own sums in
+    the form of SPEC.md §7.5 without lane numbers.
+    """
+    area = _area_option(area, format_version, "none")
     if not (1 <= int(max_categories) <= MAX_CATEGORIES_CAP):
         raise ValueError(f"max_categories must be in 1..{MAX_CATEGORIES_CAP}, got {max_categories}")
     if resume and temp_dir is None:
@@ -1302,6 +1494,8 @@ def build_generic(
             if c in explicit_cat_set
             or ArrowTilesBuilder._base_duckdb_type(col_type_map[c]) in ("VARCHAR", "STRING", "TEXT")
         ]
+        if format_version == SPEC_VERSION_LANES:  # Text columns may still be dropped
+            _check_lane_count(2 + len(payload_cols) - len(string_payload))
 
         agg_items = [
             "COUNT(*) AS input_rows",
@@ -1562,6 +1756,16 @@ def build_generic(
             WHERE {finite_xy}
         """
 
+        if area == "auto":
+            colour = view_dict.get("colorField")
+            stored = "FLOAT" if colour in downcast_float32_cols else col_type_map.get(str(colour), "")
+            summable = (
+                colour in payload_cols
+                and colour not in categorical_columns
+                and ArrowTilesBuilder._base_duckdb_type(stored) in _SUMMABLE_TYPES
+            )
+            area = {"grids": [{"sums": [{"name": colour, "column": colour}] if summable else []}]}
+
         return builder.build(
             input_query=generic_query,
             output_path=output_path,
@@ -1587,6 +1791,8 @@ def build_generic(
             view=view_dict,
             dropped_columns=dropped_columns,
             pre_dropped_rows=dropped_rows,
+            format_version=format_version,
+            area=area,
             _prevalidated_counts=(valid_rows, dropped_rows),
             _source_fingerprint=source_fp,
             _pass1_only=_pass1_only,
@@ -1620,9 +1826,19 @@ def build_gaia(
     temp_dir: str | os.PathLike[str] | None = None,
     threads: int | None = None,
     show_progress: bool = True,
+    format_version: str = SPEC_VERSION,
+    area: str | dict[str, Any] | None = None,
     _pass1_only: bool = False,
 ) -> dict[str, Any]:
-    """Build a spec-compliant v0.1 Gaia Hammer-projection .arrowtiles archive (`phot_g_mean_mag ASC`)."""
+    """Build a spec-compliant Gaia Hammer-projection .arrowtiles archive (`phot_g_mean_mag ASC`).
+
+    `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds counts and
+    sums of the stars below each tile: temperature, light, and light x colour in steps of 2
+    magnitudes. `area` changes them ("none", or your own sums in the form of SPEC.md §7.5).
+    """
+    area = _area_option(area, format_version, "auto")
+    if area == "auto":
+        area = GAIA_AREA
     if resume and temp_dir is None:
         raise ValueError("--resume requires an explicit temp_dir")
     hammer_half_w = 2.0 * math.sqrt(2.0)  # 2.8284271247461903
@@ -1880,6 +2096,8 @@ def build_gaia(
             view=gaia_view,
             dropped_columns=[],
             pre_dropped_rows=dropped_rows,
+            format_version=format_version,
+            area=area,
             _prevalidated_counts=(valid_in, dropped_rows),
             _source_fingerprint=source_fp,
             _pass1_only=_pass1_only,

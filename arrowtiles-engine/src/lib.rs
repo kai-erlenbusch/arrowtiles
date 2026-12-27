@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use serde_json::json;
 
 mod regions;
+mod summaries;
 
 const MAX_SPILL_ZOOM: u8 = 20;
 const COARSE_MAX_Z: u8 = 6;
@@ -49,6 +50,9 @@ const RESERVED_METADATA_KEYS: &[&str] = &[
     "layers",
     "edges",
 ];
+
+/// Set by the builder in v0.2 archives (SPEC §7). Free for custom use in v0.1.
+const V02_METADATA_KEYS: &[&str] = &["lanes", "area", "groups", "block_rows"];
 
 fn take_ffi_stream(stream_ptr: usize) -> Result<arrow::ffi_stream::ArrowArrayStreamReader> {
     if stream_ptr == 0 {
@@ -198,6 +202,19 @@ fn compress_tile(
         );
     }
     Ok((tid, rows, compressed))
+}
+
+/// The Arrow IPC schema message that readers put in front of a tile
+fn schema_message(schema: &Schema) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    StreamWriter::try_new_with_options(&mut out, schema, IpcWriteOptions::default())?;
+    if out.is_empty() || out.len() % 8 != 0 {
+        anyhow::bail!(
+            "Serialized Arrow IPC Schema length ({}) is not 8-byte aligned",
+            out.len()
+        );
+    }
+    Ok(out)
 }
 
 /// The columns stored in tiles for a given input: internal columns removed, types settled.
@@ -395,20 +412,9 @@ impl ArrowTilesPacker {
         let export_schema = export_schema_for(&input_schema)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-        let mut dummy_sink = Vec::new();
-        let options = IpcWriteOptions::default();
-        let _stream_writer =
-            StreamWriter::try_new_with_options(&mut dummy_sink, &export_schema, options)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let global_schema_size = dummy_sink.len();
-        if global_schema_size == 0 || global_schema_size % 8 != 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "Serialized Arrow IPC Schema length ({}) is not 8-byte aligned",
-                global_schema_size
-            )));
-        }
-
-        let b64_schema = BASE64_STANDARD.encode(&dummy_sink[0..global_schema_size]);
+        let schema = schema_message(&export_schema)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let b64_schema = BASE64_STANDARD.encode(schema);
 
         let spec_val: serde_json::Value = serde_json::from_str(&spec_metadata_json)
             .map_err(|e| PyValueError::new_err(format!("Invalid spec_metadata_json: {}", e)))?;
@@ -416,6 +422,7 @@ impl ArrowTilesPacker {
             .as_object()
             .ok_or_else(|| PyValueError::new_err("spec_metadata_json must be a JSON object"))?
             .clone();
+        let has_lanes = metadata_obj.contains_key("lanes");
 
         if let Some(meta_str) = custom_metadata {
             if !meta_str.trim().is_empty() {
@@ -425,7 +432,9 @@ impl ArrowTilesPacker {
                     PyValueError::new_err("custom_metadata must be a JSON object")
                 })?;
                 for (k, v) in custom_obj {
-                    if RESERVED_METADATA_KEYS.contains(&k.as_str()) {
+                    if RESERVED_METADATA_KEYS.contains(&k.as_str())
+                        || (has_lanes && V02_METADATA_KEYS.contains(&k.as_str()))
+                    {
                         return Err(PyValueError::new_err(format!(
                             "Custom metadata key '{}' is reserved by the ArrowTiles specification",
                             k
@@ -436,7 +445,10 @@ impl ArrowTilesPacker {
             }
         }
 
-        metadata_obj.insert("arrow_schema".to_string(), json!(b64_schema));
+        // Each lane has its own schema
+        if !has_lanes {
+            metadata_obj.insert("arrow_schema".to_string(), json!(b64_schema));
+        }
         let metadata_json = serde_json::Value::Object(metadata_obj).to_string();
 
         let tmp_path = format!("{}.tmp", output_path);
@@ -476,7 +488,8 @@ impl ArrowTilesPacker {
         self.pool.current_num_threads()
     }
 
-    /// Copies tiles made by `pack_regions` into the archive, in tile order.
+    /// Copies tiles made by `pack_regions` into the archive, in order of their id. In v0.2 the id
+    /// also says which lane a piece belongs to, and only the column lanes hold rows of the table.
     fn append_tiles(&mut self, py: Python, tiles: PyRef<'_, regions::PackedTiles>) -> PyResult<()> {
         let tiles = &*tiles;
         let writer = self
@@ -491,20 +504,23 @@ impl ArrowTilesPacker {
         );
         let (mut overview, mut total) = (0_u64, 0_u64);
         tiles
-            .for_each(|tid, rows, bytes| {
+            .for_each(|id, rows, bytes| {
                 py.check_signals()?;
-                if last.is_some_and(|prev| tid <= prev) || rows > limit {
-                    anyhow::bail!("Tile {} is out of order or holds too many rows ({})", tid, rows);
+                let (lane, tid) = (id / summaries::LANE_STEP, id % summaries::LANE_STEP);
+                let holds_rows = lane < tiles.column_lanes;
+                if last.is_some_and(|prev| id <= prev) || (holds_rows && rows > limit) {
+                    anyhow::bail!("Tile {} is out of order or holds too many rows ({})", id, rows);
                 }
-                last = Some(tid);
-                most = most.max(rows);
+                last = Some(id);
                 largest = largest.max(bytes.len());
-                total += rows as u64;
-                let coord: pmtiles::TileCoord = pmtiles::TileId::new(tid)?.into();
-                if coord.z() <= 2 {
-                    overview += bytes.len() as u64;
+                if holds_rows {
+                    most = most.max(rows);
+                    total += if lane == 0 { rows as u64 } else { 0 };
+                    if tid < PYRAMID_SIZE_BY_ZOOM[3] {
+                        overview += bytes.len() as u64;
+                    }
                 }
-                Ok(writer.add_tile(coord, bytes)?)
+                Ok(writer.add_tile(pmtiles::TileId::new(id)?.into(), bytes)?)
             })
             .map_err(regions::to_py_err)?;
         self.last_pushed_tid = last;
