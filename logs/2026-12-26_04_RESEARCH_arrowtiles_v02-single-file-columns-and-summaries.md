@@ -271,7 +271,7 @@ The first two are now in the spec.
 ## Also found
 
 - `ArrowTilesReader.list_tiles()` reads every tile in the file, not only the index. On the 34 GB Gaia file it nearly filled the memory. Fixed on the branch `spec/0.2` (0.18 s for 36,931 tiles). 0.1.2 still has it.
-- LMSys message texts, which the default build drops, would add about 242 MB as their own lane. Nothing is downloaded until a click, but a click would then load up to 3.6 MB. Smaller pieces of 500 rows are 7 to 86 kB each. This would let the Facets successor show the full message.
+- LMSys message texts, which the default build drops, would add about 440 to 540 MB as their own lane. Nothing is downloaded until a click, and with small pieces a click then loads about 22 kB. (Corrected later the same day. This line first said 242 MB and up to 3.6 MB per click, estimated from only six tiles.) This would let the Facets successor show the full message.
 
 ## Suggested order
 
