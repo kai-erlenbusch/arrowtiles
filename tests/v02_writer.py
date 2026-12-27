@@ -91,6 +91,7 @@ class Archive:
         self.max_zoom = max_zoom
         self.lanes: list[dict[str, Any]] = []
         self.pieces: dict[int, pa.RecordBatch | bytes] = {}
+        self.runs: dict[int, int] = {}  # directory entries that cover more than one id
         self.max_root = 16384 - 127
 
     def lane(self, name: str, kind: str, schema: pa.Schema) -> int:
@@ -119,7 +120,7 @@ class Archive:
             if share and last and last.offset == at and last.tile_id + last.run_length == piece_id:
                 last.run_length += 1
             else:
-                entries.append(Entry(piece_id, at, len(raw), 1))
+                entries.append(Entry(piece_id, at, len(raw), self.runs.get(piece_id, 1)))
         root, leaves = serialize_directory(entries), b""
         if len(root) > self.max_root:  # one level of leaf directories
             roots = []

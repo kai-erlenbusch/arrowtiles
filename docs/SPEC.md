@@ -115,7 +115,7 @@ A `v0.2` archive is still one PMTiles v3 file. It stores each column (or small g
 
 ### 7.1 Identity
 
-- `"version": "0.2"`, and `"required_features"` **MUST** contain `"lanes"`. No other feature is defined.
+- `"version": "0.2"`, and `"required_features"` **MUST** contain `"lanes"`. No other feature is defined. Additions that a viewer can ignore do not appear there (§7.7).
 - `"tiling"` is **required**: `"quadtree-2d"` (a map, §3 to §5) or `"rows"` (no map, §7.4).
 - `"arrow_schema"` **MUST NOT** be present. Each lane has its own schema.
 - `MinZoom` is `0`. `MaxZoom` is the deepest zoom level that holds rows, **not** the zoom level of the largest piece number. PMTiles libraries refuse z/x/y lookups above `MaxZoom`, so readers **MUST** look piece numbers up in the directory, and **MUST NOT** turn the number of a lane above `0` into z/x/y.
@@ -136,13 +136,16 @@ A `v0.2` archive is still one PMTiles v3 file. It stores each column (or small g
    - Pieces with the same bytes **MAY** be stored once. Their directory entries then point to the same place, which can lie far back in the file or in another lane, or one entry covers several ids (`run_length` above `1`). Small summary pieces often repeat.
    - Readers **MUST** take the offset and length of every piece from the directory, join requests by offset and not by id, and fetch a piece that lies far away on its own.
 3. **Payload.** Each piece follows §2 with its lane's `"schema"` in place of `"arrow_schema"`. The Zstd content checksum is **required**.
-4. **Names** are unique, for people to read. The meaning of a lane comes from its `"kind"`: `"columns"`, `"area"` (§7.5) or `"groups"` (§7.6).
+4. **Names** are unique, for people to read. The meaning of a lane comes from its `"kind"`: `"columns"`, `"area"` (§7.5) or `"groups"` (§7.6). Other kinds may be added to `v0.2` later (§7.7). Only this document defines kinds.
+   - **Unknown kinds.** Readers **MUST** skip a lane whose `"kind"` they do not know, and **MUST NOT** reject the archive because of it. They **MUST NOT** check its `"schema"`, its `"packing"` or its pieces, because the rules below do not have to hold for it. Validators **SHOULD** warn.
+   - A skipped lane keeps its position `g`, so the piece numbers of the lanes after it stay the same.
+   - Every lane, known or not, **MUST** have a unique `"name"` and a non-empty `"kind"`, **MUST** use only piece numbers from `g * 2^41` to `(g + 1) * 2^41 - 1`, in ascending order, and **MUST** store its pieces as Zstd data, because the PMTiles header says so for the whole file. A piece may be several Zstd frames in a row, and one directory entry may cover many ids.
 5. **Column lanes.**
    - A column name appears in exactly one column lane. `row_id` is required (§4).
    - Every tile that holds rows **MUST** have a piece in **every** column lane. All pieces of a tile have the same rows in the same order: highest priority first (§5.2).
    - On a map, `x_u16` and `y_u16` are together in one lane. There is no `z` column, because the tile's own zoom level gives it.
    - By default a writer **SHOULD** use one column per lane.
-6. **Packing.** A lane **MAY** have `"packing"`: `"shuffle"` or `"delta-shuffle"`. Without it, nothing is packed. Readers **MUST** reject any other value.
+6. **Packing.** A lane **MAY** have `"packing"`: `"shuffle"` or `"delta-shuffle"`. Without it, nothing is packed. In a lane of a known kind, readers **MUST** reject any other value.
    - Packing rearranges bytes before Zstd, so that Zstd finds more that repeats. Nothing is rounded, and no size changes: the Arrow message is the same except for the bytes in the value buffers.
    - It applies to every column of the lane whose values are whole numbers, floating-point numbers, dates, times, timestamps or durations of $w = 2$, $4$ or $8$ bytes. Other columns, and all validity buffers, stay as they are.
    - `"shuffle"`: in a column of $n$ values, byte $b$ of value $i$ (both from `0`, lowest byte first) is stored at position $b \cdot n + i$.
@@ -226,3 +229,5 @@ A viewer reads the piece in one go, so writers **SHOULD** leave the lane out for
 ### 7.7 Versions
 
 `v0.2` readers **MUST** also accept `v0.1` files, and **MUST** reject `"0.3"` and higher (§1). A `v0.1` file that lists `"lanes"` in `"required_features"` is an error.
+
+**Additions.** Something new that a viewer can ignore and still draw every row correctly, such as links or texts for a clicked row, is a new lane kind in a `"0.2"` file. `"required_features"` stays `["lanes"]`, so older `v0.2` viewers open the file without it. Anything a viewer must understand to draw the rows needs a new required feature or a new version.

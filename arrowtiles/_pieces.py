@@ -55,23 +55,32 @@ class PieceIndex:
 
     def entries(self, start: int = 0, stop: int | None = None) -> Iterator[tuple[int, int, int]]:
         """Yield `(piece_id, offset, length)` in ascending id order for `start <= id < stop`."""
+        for first, run, offset, length in self.runs(start, stop):
+            end = first + run if stop is None else min(stop, first + run)
+            for piece_id in range(max(start, first), end):
+                yield piece_id, offset, length
+
+    def runs(self, start: int = 0, stop: int | None = None) -> Iterator[tuple[int, int, int, int]]:
+        """Yield `(first_id, run_length, offset, length)`: directory entries as stored, without listing every id.
+
+        One entry of a lane this version does not know can cover thousands of ids.
+        """
         yield from self._walk(self._root(), start, stop)
 
-    def _walk(self, directory: list[Any], start: int, stop: int | None) -> Iterator[tuple[int, int, int]]:
+    def _walk(self, directory: list[Any], start: int, stop: int | None) -> Iterator[tuple[int, int, int, int]]:
         for i, entry in enumerate(directory):
             if stop is not None and entry.tile_id >= stop:
                 return
             if entry.run_length > 0:
-                for piece_id in range(entry.tile_id, entry.tile_id + entry.run_length):
-                    if piece_id >= start and (stop is None or piece_id < stop):
-                        yield piece_id, entry.offset, entry.length
+                if entry.tile_id + entry.run_length > start:
+                    yield entry.tile_id, entry.run_length, entry.offset, entry.length
             elif i + 1 == len(directory) or directory[i + 1].tile_id > start:
                 yield from self._walk(self._leaf(entry), start, stop)
 
 
 @dataclass(frozen=True)
 class Lane:
-    """One entry of `metadata.lanes`."""
+    """One entry of `metadata.lanes`. A lane of an unknown kind keeps its place, but has an empty schema."""
 
     index: int
     name: str
@@ -80,11 +89,17 @@ class Lane:
     schema: pa.Schema
     packing: str | None = None
 
+    @property
+    def is_known(self) -> bool:
+        return self.kind in LANE_KINDS
+
     def piece_id(self, tile_id: int) -> int:
         return self.index * LANE_STEP + tile_id
 
     def decode(self, data: bytes) -> list[pa.RecordBatch]:
         """The RecordBatches of a decompressed piece, with packed columns restored."""
+        if not self.is_known:
+            raise ValueError(f"Lane '{self.name}' has the unknown kind {self.kind!r} and cannot be read")
         batches = list(ipc.open_stream(self.schema_bytes + data))
         if self.packing is None:
             return batches
@@ -124,7 +139,11 @@ def _unpack(col: pa.Array, delta: bool) -> pa.Array:
 
 
 def parse_lanes(metadata: dict[str, Any]) -> list[Lane]:
-    """Read `metadata.lanes`. Raises `ValueError` if it does not follow SPEC.md §7.2."""
+    """Read `metadata.lanes`. Raises `ValueError` if it does not follow SPEC.md §7.2.
+
+    Lanes of an unknown kind stay in the list, because the position of a lane is part of its piece numbers.
+    Nothing else about them is checked, so that later additions to v0.2 still open here.
+    """
     raw_lanes = metadata.get("lanes")
     if not isinstance(raw_lanes, list) or not 1 <= len(raw_lanes) <= MAX_LANES:
         raise ValueError(f"metadata.lanes must be a list of 1 to {MAX_LANES} lanes")
@@ -136,8 +155,12 @@ def parse_lanes(metadata: dict[str, Any]) -> list[Lane]:
         name, kind, schema_b64 = raw.get("name"), raw.get("kind"), raw.get("schema")
         if not isinstance(name, str) or not name or name in names:
             raise ValueError(f"lanes[{index}].name must be a unique non-empty string, got {name!r}")
+        if not isinstance(kind, str) or not kind:
+            raise ValueError(f"lanes[{index}].kind must be a non-empty string, got {kind!r}")
+        names.add(name)
         if kind not in LANE_KINDS:
-            raise ValueError(f"lanes[{index}].kind {kind!r} is unknown (expected one of {LANE_KINDS})")
+            lanes.append(Lane(index, name, kind, b"", pa.schema([])))
+            continue
         if raw.get("packing") not in PACKINGS:
             raise ValueError(f"lanes[{index}].packing {raw['packing']!r} is unknown (expected one of {PACKINGS[1:]})")
         if not isinstance(schema_b64, str) or not schema_b64:
@@ -149,7 +172,6 @@ def parse_lanes(metadata: dict[str, Any]) -> list[Lane]:
             raise ValueError(f"lanes[{index}].schema cannot be decoded: {exc}") from exc
         if len(schema_bytes) % 8 != 0 or schema_bytes[-8:] == IPC_EOS:
             raise ValueError(f"lanes[{index}].schema must be 8-byte aligned and have no EOS marker")
-        names.add(name)
         lanes.append(Lane(index, name, kind, schema_bytes, schema, raw.get("packing")))
     return lanes
 

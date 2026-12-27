@@ -306,6 +306,14 @@ def _source_places(a: Archive) -> None:
     _edit(a, "area.0", "cell", move, key % LANE_STEP)
 
 
+def _unknown_pieces(a: Archive, runs: dict[int, int]) -> None:
+    """Add a lane of an unknown kind. `runs`: first id in the lane -> number of ids its entry covers."""
+    a.lanes.append({"name": "later", "kind": "by_row"})
+    for first, run in runs.items():
+        key = (len(a.lanes) - 1) * LANE_STEP + first
+        a.pieces[key], a.runs[key] = zstd_frame(b"piece %d" % first), run
+
+
 BROKEN = {
     "arrow_schema": (lambda a: a.metadata.update(arrow_schema="AAAA"), "arrow_schema must not be present"),
     "no lanes feature": (lambda a: a.metadata.update(required_features=[]), "must contain 'lanes'"),
@@ -313,7 +321,13 @@ BROKEN = {
     "no tiling": (lambda a: a.metadata.pop("tiling"), "'tiling'"),
     "unknown tiling": (lambda a: a.metadata.update(tiling="octree-3d"), "octree-3d"),
     "lane name twice": (lambda a: a.lanes[1].update(name="place"), "unique"),
-    "unknown lane kind": (lambda a: a.lanes[1].update(kind="extra"), "is unknown"),
+    "required column in an unknown lane": (lambda a: a.lanes[1].update(kind="extra"), "'row_id' is in no lane"),
+    "no lane kind": (lambda a: a.lanes[1].pop("kind"), "kind must be a non-empty string"),
+    "area in an unknown lane": (lambda a: a.lanes[a.index("area.0")].update(kind="extra"), "is not a lane of kind 'area'"),
+    "unknown lane without a name": (lambda a: a.lanes.append({"kind": "extra"}), "unique non-empty string"),
+    "unknown lane with a name twice": (lambda a: a.lanes.append({"name": "mag", "kind": "extra"}), "unique non-empty string"),
+    "unknown lane runs into itself": (lambda a: _unknown_pieces(a, {0: 10, 5: 1}), "not in ascending order"),
+    "unknown lane leaves its numbers": (lambda a: _unknown_pieces(a, {LANE_STEP - 2: 3}), "leaves lane"),
     "column twice": (lambda a: a.lane("again", "columns", pa.schema([("mag", pa.float32())])) and None, "more than one lane"),
     "missing piece": (lambda a: a.pieces.pop(a.index("mag") * LANE_STEP), "same tiles"),
     "piece above all lanes": (lambda a: a.pieces.update({900 * LANE_STEP: a.pieces[0]}), "is in lane 900"),
@@ -395,6 +409,55 @@ def test_version_gates(full: Archive, v01_path: Path, tmp_path: Path) -> None:
     refuse("must list 'lanes'", required_features=[])
     refuse("tiling", tiling=None)
     refuse("octree", required_features=["lanes", "octree"])
+
+
+def _with_unknown_lanes(full: Archive, at: int) -> Archive:
+    """Put two lanes of a later format before lane `at`. The lanes after them move up by two."""
+
+    def moved(lane: int) -> int:
+        return lane + 2 if lane >= at else lane
+
+    def renumber(obj):
+        if isinstance(obj, dict):
+            return {k: moved(v) if k == "lane" else renumber(v) for k, v in obj.items()}
+        return [renumber(v) for v in obj] if isinstance(obj, list) else obj
+
+    archive = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    archive.metadata.update({key: renumber(archive.metadata[key]) for key in ("area", "groups")})
+    archive.lanes = copy.deepcopy(full.lanes)
+    archive.lanes[at:at] = [
+        {"name": "links", "kind": "by_row", "schema": 7, "packing": {"new": "one"}},
+        {"name": "bare", "kind": "extra"},
+    ]
+    archive.pieces = {moved(k // LANE_STEP) * LANE_STEP + k % LANE_STEP: v for k, v in full.pieces.items()}
+    # Numbered by row, not by tile: one entry covers two billion rows, and one piece has three Zstd frames.
+    links = at * LANE_STEP
+    archive.pieces |= {links: zstd_frame(b"a") * 3, links + 2 * 10**9: zstd_frame(b"b")}
+    archive.runs = {links: 2 * 10**9, links + 2 * 10**9: LANE_STEP - 2 * 10**9}
+    archive.pieces[(at + 1) * LANE_STEP + 77] = b"not even Zstd"
+    return archive
+
+
+@pytest.mark.parametrize("place", ["first", "middle", "last"])
+def test_unknown_lanes_are_skipped(place: str, full: Archive, v02_path: Path, tmp_path: Path) -> None:
+    """Later additions such as links must not stop this version from drawing the rows (SPEC.md §7.2, §7.7)."""
+    at = {"first": 0, "middle": full.index("area.0"), "last": len(full.lanes)}[place]
+    path = _with_unknown_lanes(full, at).write(tmp_path / "later.arrowtiles")
+    result, plain = validate_file(path), validate_file(v02_path)
+    assert result.ok, result.errors
+    assert len(result.warnings) == 2 and all("does not know" in w for w in result.warnings)
+    assert "'links'" in result.warnings[0] and "'by_row'" in result.warnings[0]
+    for field in ("tile_count", "total_rows", "actual_max_zoom", "max_compressed_tile_bytes", "max_compressed_tile_coord"):
+        assert getattr(result, field) == getattr(plain, field)
+    with ArrowTilesReader(path) as new, ArrowTilesReader(v02_path) as old:
+        assert new.schema().equals(old.schema()) and new.list_tiles() == old.list_tiles()
+        for t in old.list_tiles():
+            assert new.read_tile(*t).equals(old.read_tile(*t))
+            for grid in range(2):
+                assert new.read_area(*t, grid=grid) == old.read_area(*t, grid=grid)
+        assert new.read_groups("model").equals(old.read_groups("model"))
+        with pytest.raises(ValueError, match="unknown kind 'by_row'"):
+            new._lanes[at].decode(b"")
 
 
 def test_step_too_small_is_found_without_reading_rows(full: Archive, tmp_path: Path) -> None:

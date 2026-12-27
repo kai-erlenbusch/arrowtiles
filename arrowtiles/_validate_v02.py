@@ -103,8 +103,13 @@ class V02Validator:
         except ValueError as exc:
             self.errors.append(str(exc))
             return self.scan
-        self._check_columns()
-        if not self._read_directory():
+        self.warnings.extend(
+            f"Lane '{lane.name}' has the kind {lane.kind!r}, which this version does not know. It was not checked"
+            for lane in self.lanes
+            if not lane.is_known
+        )
+        complete = self._check_columns()
+        if not self._read_directory() or not complete:
             return self.scan
         uses = self._check_area_metadata() + self._check_groups_metadata()
         self._check_summary_lanes_used(uses)
@@ -131,7 +136,8 @@ class V02Validator:
 
     # ---- metadata and directory ---------------------------------------------------------------
 
-    def _check_columns(self) -> None:
+    def _check_columns(self) -> bool:
+        """Return `False` if a required column is missing. The rows cannot be checked without it."""
         required = {"row_id": pa.uint64()}
         if self.is_map:
             required |= {"x_u16": pa.uint16(), "y_u16": pa.uint16()}
@@ -184,23 +190,29 @@ class V02Validator:
                     self.errors.append(f"stats['{name}'].counts must have one whole number per category")
                 elif _is_int(stat.get("null_count")) and sum(counts) + stat["null_count"] != self.meta.get("total_rows"):
                     self.errors.append(f"stats['{name}'].counts and null_count do not add up to total_rows")
+        return required.keys() <= self.columns.keys()
 
     def _read_directory(self) -> bool:
-        """Collect the pieces of every lane and check their order."""
+        """Collect the pieces of every lane and check their order. Of unknown lanes, check only the order."""
         last_id, end = -1, 0
         try:
-            for piece_id, offset, length in PieceIndex(self.source, self.header).entries():
+            for piece_id, run, offset, length in PieceIndex(self.source, self.header).runs():
                 lane, tile_id = divmod(piece_id, LANE_STEP)
                 if lane >= len(self.lanes):
                     self.errors.append(f"Piece {piece_id} is in lane {lane}, but there are {len(self.lanes)} lanes")
+                    return False
+                if tile_id + run > LANE_STEP:
+                    self.errors.append(f"The entry of piece {piece_id} covers {run} ids and leaves lane {lane}")
                     return False
                 if piece_id <= last_id:
                     self.errors.append(f"Pieces are not in ascending order: {piece_id} after {last_id}")
                     return False
                 if offset > end:
                     self.errors.append(f"Piece {piece_id} is not stored right after the piece before it")
-                last_id, end = piece_id, max(end, offset + length)
-                self.pieces.setdefault(lane, {})[tile_id] = (offset, length)
+                last_id, end = piece_id + run - 1, max(end, offset + length)
+                if not self.lanes[lane].is_known:
+                    continue
+                self.pieces.setdefault(lane, {}).update(dict.fromkeys(range(tile_id, tile_id + run), (offset, length)))
                 if length > self.scan.max_piece_bytes:
                     self.scan.max_piece_bytes = length
                     self.scan.max_piece_coord = tuple(tileid_to_zxy(tile_id))
@@ -384,7 +396,7 @@ class V02Validator:
         return [item.get("lane") for item in groups.values()]
 
     def _check_summary_lanes_used(self, used: list[Any]) -> None:
-        summary = [lane.index for lane in self.lanes if lane.kind != "columns"]
+        summary = [lane.index for lane in self.lanes if lane.kind in ("area", "groups")]
         refs = [u for u in used if _is_int(u)]
         if len(set(refs)) != len(refs):
             self.errors.append("Two entries of metadata.area or metadata.groups use the same lane")
