@@ -35,6 +35,8 @@ deepgraph adds many more dots, and one picture in which the map, the groups and 
 2. **Every number comes from the whole table**, never from the dots that happen to be loaded.
 3. **One data file.** Nothing extra is stored beside the `.arrowtiles` file.
 
+**Correction, later the same day:** the app is not limited to `.arrowtiles` files. This plan reads as if every table must first become one. Rule 3 only applies when an `.arrowtiles` file is used, and which other files the app opens, and how, still has to be planned.
+
 ## What I tested today
 
 I flew all 2,835,490 LMSys rows from the map into groups, in a copy of deepgraph (`a390bdb`) on the Intel graphics. The places were worked out beforehand and stored in the test file.

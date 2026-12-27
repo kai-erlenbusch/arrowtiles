@@ -134,7 +134,9 @@ The own code of my test readers is about 9.6 kB for Parquet and 2.7 kB for 0.2, 
 
 ## What I conclude
 
-My recommendation is to put the rows in Parquet and our counts and sums inside the same file, instead of finishing 0.2 as a format of its own.
+**Changed later the same day: I now recommend keeping 0.2.** My strongest reason for Parquet was that the Facets successor could use one file for its charts and its dots. The owner pointed out that it is not limited to `.arrowtiles`, so that reason is gone. What is left is that other tools could open the file directly, which does not outweigh slower Gaia views and the rework. The decision is the owner's.
+
+My first recommendation was to put the rows in Parquet and our counts and sums inside the same file, instead of finishing 0.2 as a format of its own.
 
 - **For it:** the data opens directly in DuckDB, Python, R and others. Speed and size are about the same. The part that looks new, the stored counts and sums, stays.
 - **Against it:** dense Gaia zooms take about 25% longer on a slow connection, the start of full Gaia about 0.9 instead of 0.6 seconds, and the first change of colour 0.11 instead of 0.06 seconds unless the indexes are read ahead.
