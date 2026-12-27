@@ -241,6 +241,20 @@ It approved section 7 of the spec for the next step and raised small points:
 
 140 tests pass, 3 of them new.
 
+## Check of Antigravity's plans for deepgraph
+
+Its plans of 27 December for reading 0.2 fit the spec. Five points to change:
+
+| Point | Why |
+| :-- | :-- |
+| Keep light in 32-bit floats, not `rgba16float` | 16-bit floats turn a star fainter than about magnitude 18.8 into 0. That is 78% of the 16.4 million stars in the Magellanic Cloud test. With cells 8 pixels wide, the faint light vanishes in 74% of cells at zoom level 8 and in all of them at level 10. Scaling it up does not solve it: with a scale that keeps the faint light, the brightest cell at level 6 reaches 369,616, above the 16-bit limit of 65,504 |
+| Use `n` to see that nothing is hidden | In the Gaia sample, all 125,878 cells with nothing hidden kept a small rounding leftover. Dividing two leftovers gives a random colour |
+| Load only the index parts of the lanes in use | With 15 to 20 lanes the full Gaia index grows from 0.1 MiB to an estimated 1.3 to 1.7 MiB. One lane needs about 0.09 MiB, and its parts lie next to each other |
+| Fetch `row_id` only for picked rows, row lists and neighbours | It is 12% of the Gaia sample, twice an ordinary column. Range filters on a column do not need it |
+| Read the cell count and the step from the file | 32 cells and 2 magnitudes are only what fits Gaia |
+
+The first two are now in the spec.
+
 ## Limits
 
 - **Filters.** Stored counts are exact for the whole table and for whole tiles, one column at a time. With a filter over several columns, the viewer must count rows. For LMSys it can load every row. For Gaia, a filtered view stays an estimate.

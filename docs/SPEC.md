@@ -194,6 +194,8 @@ For each tile, a grid of small cells with the number of rows in each cell and th
 
 - A viewer loads a tile only together with all tiles above it. Let $P$ be a loaded tile and $R$ one of its four child areas in which no tile is loaded. If $R$ has no tile, nothing is hidden there. Otherwise the quarter of $P$'s cells inside $R$, minus the loaded rows in those cells, is what is hidden in $R$. This includes loaded rows of tiles above $P$.
 - For a sharper picture, replace cells by the grid of a deeper tile, as deep as wanted. Do this **only for a child area whose tile has its own grid**, and keep the coarser cells everywhere else. A tile without a grid is the end of its branch, and its rows are in the coarser cells. An area without a child tile can still hold rows of the tile above it.
+- Decide from `n` whether a cell still hides rows. If no rows are left, ignore what is left of its sums: stored sums are rounded, so subtracting never gives exactly `0`, and an average of two such leftovers is meaningless.
+- Keep light in 32-bit floats until the brightness curve. Raw light such as $10^{-0.4 \cdot G}$ does not fit in 16-bit floats (`rgba16float`): a star fainter than about magnitude 18.8 becomes `0`.
 - Never use a grid from above $P$ for $R$. The directory shows which tiles and grids exist.
 - Add stored light and loaded rows together **before** any brightness curve.
 - Smooth between cells **inside a tile only**. The neighbouring tile may have more rows loaded, and smoothing across the border draws a line.
