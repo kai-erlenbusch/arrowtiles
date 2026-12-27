@@ -97,9 +97,31 @@ Real counts and weight sums only, no curves. Every link is counted once, and all
 
 ## Open before this can go in the spec
 
-- **Unknown lanes.** Our 0.2 reader refuses a file with a lane kind it does not know, so these files cannot be opened by it. If 0.2 viewers skipped such lanes, files with links and text would still open in them. 0.2 is not published yet, so this is cheap to change now.
+- **Unknown lanes: solved on 2026-12-27, see below.** Our 0.2 reader refused a file with a lane kind it did not know.
 - Whether links have a direction, and whether a dot can have more than one kind of link.
 - The running number needs 8 bytes instead of 4 above 4.29 billion dots.
+
+## Follow-up on 2026-12-27
+
+**0.2 viewers now skip lanes they do not know** (SPEC §7.2 and §7.7, reader and validator). A skipped lane keeps its position, and its schema, packing and pieces are not checked. The validator warns. Links and text can therefore be added to a `"0.2"` file.
+
+- Both test files open in the reader, with every tile equal to the plain 0.2 file. The validator accepts them with three warnings.
+- The validator first refused them, and rightly so: the prototype had left out the end marker that SPEC §2 requires in every piece. Both files were rebuilt and checked again.
+- The rebuilt files hold up to **2,048 links per piece**. LMSys: 41 kB and 58 ms per click instead of 58 kB and 61 ms. Links take 137.8 MB instead of 135.8, and the directory 122 kB instead of 111.
+
+**Optional extra columns on links** were suggested in review, so that deepgraph can colour and name neighbours that are not loaded. Sizes with 2,048 links per piece:
+
+| Extra column | Graph | Links without | Links with |
+| :-- | :-- | --: | --: |
+| Topic of the neighbour | same conversation | 138 MB | 149 MB (+8%) |
+| Topic of the neighbour | 10 nearest | 295 MB | 316 MB (+7%) |
+| Place in a second layout | same conversation | 138 MB | 205 MB (+49%) |
+| Place in a second layout | 10 nearest | 295 MB | 375 MB (+27%) |
+| Name of the neighbour | arXiv | 0.73 MB | 1.53 MB (+110%) |
+
+- A group column is cheap. A second layout and names are not, so each needs its own switch in the builder.
+- A stored group only helps while the map is coloured by that column.
+- A direction column was not measured.
 
 ## Not tested
 
