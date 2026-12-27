@@ -10,6 +10,8 @@ scope: [deepgraph, arrowtiles]
 
 I read the five commits after `dfce659` (up to `a0e69e5`, branch `feat/arrowtiles-v02`) and ran them on a separate copy, next to the version before them. Nothing in the deepgraph repository was changed.
 
+> **Added later the same day:** Antigravity's own audit found a serious fault that this review missed: after one colour change and a zoom, the workers never come to rest. It also shows a better way than raising the size limit (point 4). The checked findings and the fix list to use are in `2026-12-27_02`.
+
 **Verdict:** good work. Files in format 0.2 open, look the same as 0.1, and load much faster when zooming. Two faults should be fixed before step 2: a column that fails to load is handled badly, and the filter gives wrong answers about categories after zooming.
 
 ## What holds up
