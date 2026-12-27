@@ -1092,7 +1092,12 @@ class ArrowTilesBuilder:
             memory_budget,
             not self._explicit_temp_dir,  # A resume needs the region files
             self.total_threads,
-            (json.dumps(area, allow_nan=False) if area is not None else None, group_cols, int(_max_group_rows))
+            (
+                json.dumps(area, allow_nan=False) if area is not None else None,
+                group_cols,
+                int(_max_group_rows),
+                priority_meta.get("column"),
+            )
             if lanes
             else None,
         )

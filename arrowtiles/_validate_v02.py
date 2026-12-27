@@ -10,7 +10,6 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.ipc as ipc
 from pmtiles.tile import tileid_to_zxy, zxy_to_tileid
 
 from arrowtiles._pieces import IPC_EOS, LANE_STEP, GetBytes, Lane, PieceIndex, column_lanes, parse_lanes
@@ -408,7 +407,7 @@ class V02Validator:
             data = zstd_decompress(raw)
             if data[:4] != b"\xff\xff\xff\xff" or data[-8:] != IPC_EOS:
                 self.errors.append(f"{where} must start with an IPC message and end with the 8-byte EOS marker")
-            batches = list(ipc.open_stream(lane.schema_bytes + data))
+            batches = lane.decode(data)
         except Exception as exc:
             self.errors.append(f"{where} cannot be read: {exc}")
             return None

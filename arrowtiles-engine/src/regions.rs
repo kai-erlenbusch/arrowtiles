@@ -33,7 +33,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::summaries::{Format2, LANE_STEP};
+use crate::summaries::{Format2, V02Options, LANE_STEP};
 use crate::{
     build_rayon_pool, compress_tile, export_schema_for, take_ffi_stream, PackedTile, COARSE_MAX_Z,
     MAX_SPILL_ZOOM, RESERVED_OUTPUT_COLUMNS,
@@ -1502,9 +1502,7 @@ fn pack_typed<V: KeyValue>(
     let schema = tile_schema(&stored)?;
     let lanes = match v02 {
         None => None,
-        Some((area, groups, max_group_rows)) => {
-            Some(Format2::new(&schema, area.as_deref(), groups, *max_group_rows)?)
-        }
+        Some(options) => Some(Format2::new(&schema, options)?),
     };
     let path = dir.join("tiles.bin");
     let sink = Mutex::new(TileSink {
@@ -1568,10 +1566,6 @@ fn pack_typed<V: KeyValue>(
     }
     Ok(packed)
 }
-
-/// v0.2 only: `metadata.area` without lane numbers as JSON, the columns to count by group, and the
-/// most rows such a count may have
-type V02Options = (Option<String>, Vec<String>, usize);
 
 /// Step 2. `repeated` says what to do with rows equal in position and every column:
 /// "warn" counts them, "drop" keeps one of each, "error" stops, "keep" skips the check.

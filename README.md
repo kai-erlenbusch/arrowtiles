@@ -116,7 +116,7 @@ arrowtiles inspect "embeddings.arrowtiles"
 | `--keep-source-xy` | Retain raw `Float32`/`Float64` source X/Y columns alongside quantized `x_u16`/`y_u16`. |
 | `--keep-float64` | Retain `Float64` (`DOUBLE`) payload columns instead of downcasting in-range floats to `Float32`. |
 | `--temp-dir`, `--resume` | Keep the Pass 1 regions in `--temp-dir` and reuse them on `--resume` if the input and settings still match. Needs about 100 bytes of free disk per row on a Gaia-like table. |
-| `--format` | `0.1` (default) or `0.2` (**draft**, may still change, and `deepgraph` cannot open it yet): stores every column separately, so a viewer downloads only the columns it draws, and adds the number of rows per category. |
+| `--format` | `0.1` (default) or `0.2` (**draft**, may still change, and `deepgraph` cannot open it yet): stores every column separately, so a viewer downloads only the columns it draws, packs numbers better without rounding them, and adds the number of rows per category. |
 | `--area` | With `--format 0.2`: counts and sums of the rows below each tile, so a viewer can show what it has not loaded yet. `none` (default), `auto` (default for `--preset gaia`: temperature, light and colour of hidden stars), or your own as JSON, see [`docs/SPEC.md`](docs/SPEC.md) §7.5. |
 | `--repeated-rows` | Rows equal to another in every column of the source except the row id, including columns that are not stored in the archive: `warn` (default, count them), `drop` (keep one of each), `error`, or `keep` (skip the check). |
 

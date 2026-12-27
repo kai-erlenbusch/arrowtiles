@@ -11,11 +11,13 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
+from pmtiles.tile import zxy_to_tileid
 from v02_writer import Archive, from_v01
 
 from arrowtiles import ArrowTilesReader, build_gaia, build_generic, validate_file
 from arrowtiles.__main__ import main
 from arrowtiles._pieces import LANE_STEP
+from arrowtiles._zstd import zstd_decompress
 from arrowtiles.builder import GAIA_AREA, ArrowTilesBuilder
 
 ROWS = 4_000
@@ -223,6 +225,66 @@ def test_dropped_repeats_are_not_counted(tmp_path: Path) -> None:
         assert top is not None and sum(top["n"].to_pylist()) == ROWS
         whole = duckdb.sql(f"SELECT sum(mag::DOUBLE) FROM ({QUERY})").fetchone()[0]
         assert math.fsum(top["mag.sum"].to_pylist()) == pytest.approx(whole, rel=1e-6)
+
+
+def _undo_packing(data: bytes, width: int, packing: str) -> bytes:
+    """SPEC.md §7.2, one value at a time."""
+    n, wrap, last, out = len(data) // width, 2 ** (8 * width), 0, b""
+    for i in range(n):
+        value = sum(data[b * n + i] << (8 * b) for b in range(width))
+        if packing == "delta-shuffle":
+            step = value // 2 if value % 2 == 0 else wrap - (value + 1) // 2
+            last = value = (last + step) % wrap
+        out += value.to_bytes(width, "little")
+    return out
+
+
+@pytest.mark.parametrize("sort_dir", ["ASC", "DESC"])
+def test_packing_follows_the_spec(tmp_path: Path, sort_dir: str) -> None:
+    """Undone by hand, every column has the same bytes as in a v0.1 file, which packs nothing."""
+    out, _ = _build(tmp_path, "new", sort_dir=sort_dir)
+    old, _ = _build(tmp_path, "old", sort_dir=sort_dir, format_version="0.1", area=None)
+    with ArrowTilesReader(out) as new, ArrowTilesReader(old) as plain:
+        lanes = {lane["name"]: lane.get("packing") for lane in new.metadata()["lanes"]}
+        columns = {name: how for name, how in lanes.items() if "." not in name}
+        assert columns == {
+            "place": None, "row_id": "shuffle", "mag": "delta-shuffle", "v": "shuffle", "whole": "shuffle",
+            "big": "shuffle", "kind": None, "many": "shuffle", "flag": None,
+        }  # fmt: skip
+        assert {how for name, how in lanes.items() if name.startswith("groups.")} == {"delta-shuffle"}
+        assert {how for name, how in lanes.items() if name.startswith("area.") and name.count(".") == 1} == {"delta-shuffle"}
+        assert {how for name, how in lanes.items() if name.startswith("area.") and name.count(".") > 1} == {"shuffle"}
+        checked = 0
+        for tile in [(0, 0, 0), new.list_tiles()[-1]]:
+            want = plain.read_tile(*tile, decode_coords=False, decode_categories=False)
+            assert want is not None
+            for name, how in columns.items():
+                if how is None:
+                    continue
+                lane = next(lane for lane in new._lanes if lane.name == name)
+                raw = new._index.get(lane.piece_id(zxy_to_tileid(*tile)))
+                assert raw is not None
+                stored = pa.ipc.open_stream(lane.schema_bytes + zstd_decompress(raw)).read_all()[name].chunk(0)
+                expected = want[name].combine_chunks()
+                expected = expected.chunk(0) if isinstance(expected, pa.ChunkedArray) else expected
+                width = stored.type.bit_width // 8
+                size = len(stored) * width
+                got = _undo_packing(stored.buffers()[1].to_pybytes()[:size], width, how)
+                at = expected.offset * width
+                assert got == expected.buffers()[1].to_pybytes()[at : at + size], (tile, name)
+                checked += 1
+        assert checked == 12
+
+
+def test_unknown_packing_is_refused(tmp_path: Path) -> None:
+    old, _ = _build(tmp_path, "old", format_version="0.1", area=None)
+    archive = from_v01(old, cells=8, grids=[], groups=[])
+    archive.lanes[1]["packing"] = "zip"
+    path = archive.write(tmp_path / "zip.arrowtiles")
+    with pytest.raises(ValueError, match="packing 'zip' is unknown"):
+        ArrowTilesReader(path)
+    result = validate_file(path)
+    assert not result.ok and any("packing 'zip' is unknown" in e for e in result.errors)
 
 
 def test_too_many_groups_for_one_piece(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

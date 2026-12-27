@@ -25,7 +25,8 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::regions::{read_at, TileEntry, TileSink};
-use crate::{compress_tile, schema_message, PackedTile};
+use crate::packing::{unpack, width, Packing};
+use crate::{compress_piece, schema_message, PackedTile};
 
 /// Piece `t` of lane `g` has the PMTiles id `g * LANE_STEP + t`.
 pub const LANE_STEP: u64 = 1 << 41;
@@ -37,10 +38,15 @@ const NO_RANGE: u64 = 1 << 16;
 const CELL_BYTES: u64 = 40;
 const SUM_BYTES: u64 = 24;
 
+/// `metadata.area` without lane numbers as JSON, the columns to count by group, the most rows such a
+/// count may have, and the column that the rows of a tile are sorted by
+pub type V02Options = (Option<String>, Vec<String>, usize, Option<String>);
+
 struct Lane {
     name: String,
     kind: &'static str,
     schema: Arc<Schema>,
+    packing: Option<Packing>,
 }
 
 /// Lane names must be unique, and columns may be called anything.
@@ -135,30 +141,36 @@ fn as_numbers(col: &ArrayRef) -> Result<Vec<f64>> {
 }
 
 impl Format2 {
-    /// `area` is `metadata.area` without lane numbers. `tile` is the schema of a whole tile.
-    /// Rows per group and tile are left out for columns that need more than `max_group_rows` rows.
-    pub fn new(
-        tile: &Schema,
-        area: Option<&str>,
-        groups: &[String],
-        max_group_rows: usize,
-    ) -> Result<Self> {
+    /// `tile` is the schema of a whole tile.
+    pub fn new(tile: &Schema, options: &V02Options) -> Result<Self> {
+        let (area, groups, max_group_rows, sorted_by) = options;
         let names = tile.fields().iter().map(|f| f.name().clone());
         let mut free = Names(names.collect());
         let mut columns = Vec::new();
-        let mut lane = |name: String, picks: Vec<usize>| -> Result<()> {
-            let schema = Arc::new(tile.project(&picks)?);
-            let kind = "columns";
-            columns.push((picks, Lane { name, kind, schema }));
+        let mut lane = |name: String, picks: Vec<usize>, packing| -> Result<()> {
+            let lane = Lane {
+                name,
+                kind: "columns",
+                schema: Arc::new(tile.project(&picks)?),
+                packing,
+            };
+            columns.push((picks, lane));
             Ok(())
         };
+        // Places inside a tile are close to random: packing them saves less than 1%
         lane(
             free.free("place".into()),
             vec![tile.index_of("x_u16")?, tile.index_of("y_u16")?],
+            None,
         )?;
         for (i, f) in tile.fields().iter().enumerate() {
             if !matches!(f.name().as_str(), "x_u16" | "y_u16" | "z") {
-                lane(f.name().clone(), vec![i])?;
+                let how = if sorted_by.as_ref() == Some(f.name()) {
+                    Packing::DeltaShuffle
+                } else {
+                    Packing::Shuffle
+                };
+                lane(f.name().clone(), vec![i], width(f.data_type()).map(|_| how))?;
             }
         }
         let mut out = Format2 {
@@ -167,7 +179,7 @@ impl Format2 {
             number_at: Vec::new(),
             area: None,
             groups: Vec::new(),
-            max_group_rows,
+            max_group_rows: *max_group_rows,
             seen: Mutex::default(),
         };
         for g in groups {
@@ -324,7 +336,8 @@ impl Format2 {
             .par_iter()
             .enumerate()
             .map(|(g, (picks, lane))| {
-                let piece = compress_tile(&lane.schema, batch.project(picks)?, tid, max_rows)?;
+                let batch = batch.project(picks)?;
+                let piece = compress_piece(&lane.schema, batch, lane.packing, tid, max_rows)?;
                 Ok((g as u64 * LANE_STEP + tid, piece.1, piece.2))
             })
             .collect()
@@ -367,7 +380,7 @@ impl Format2 {
                 schemas: self
                     .columns
                     .iter()
-                    .map(|c| schema_message(&c.1.schema))
+                    .map(|c| Ok((schema_message(&c.1.schema)?, c.1.packing)))
                     .collect::<Result<_>>()?,
                 area: &area,
                 grids: &grids,
@@ -415,7 +428,8 @@ impl Format2 {
                 ],
             )?;
             let lane = self.columns.len() + lanes.len();
-            let piece = compress_tile(&schema, batch, 0, u32::MAX)
+            let packing = Some(Packing::DeltaShuffle);
+            let piece = compress_piece(&schema, batch, packing, 0, u32::MAX)
                 .map_err(|e| anyhow!("Rows per group of '{name}': {e}"))?;
             sink.write((lane as u64 * LANE_STEP, piece.1, piece.2))?;
             groups.insert(name.clone(), json!({ "lane": lane }));
@@ -423,6 +437,7 @@ impl Format2 {
                 name: free.free(format!("groups.{name}")),
                 kind: "groups",
                 schema,
+                packing,
             });
         }
         if !groups.is_empty() {
@@ -431,7 +446,11 @@ impl Format2 {
         let lanes = self.columns.iter().map(|c| &c.1).chain(&lanes);
         let lanes = lanes.map(|l| {
             let schema = BASE64_STANDARD.encode(schema_message(&l.schema)?);
-            Ok(json!({"name": l.name, "kind": l.kind, "schema": schema}))
+            let mut lane = json!({"name": l.name, "kind": l.kind, "schema": schema});
+            if let Some(packing) = l.packing {
+                lane["packing"] = json!(packing.name());
+            }
+            Ok(lane)
         });
         meta.insert("lanes".into(), lanes.collect::<Result<Vec<_>>>()?.into());
         meta.insert("counts".into(), counts.into());
@@ -528,6 +547,7 @@ impl Area {
                         name: free.free(format!("area.{i}.{}", s.name)),
                         kind: "area",
                         schema: Arc::new(Schema::new(fields)),
+                        packing: Some(Packing::Shuffle),
                     },
                 });
             }
@@ -545,6 +565,7 @@ impl Area {
                     name: free.free(format!("area.{i}")),
                     kind: "area",
                     schema: Arc::new(Schema::new(fields)),
+                    packing: Some(Packing::DeltaShuffle),
                 },
                 sums,
             });
@@ -634,8 +655,8 @@ struct AreaWriter<'a> {
     per_lane: usize,
     /// The lane of each number column
     lanes_of: Vec<usize>,
-    /// The Arrow schema message of each column lane
-    schemas: Vec<Vec<u8>>,
+    /// The Arrow schema message of each column lane, and how it is packed
+    schemas: Vec<(Vec<u8>, Option<Packing>)>,
     area: &'a Area,
     grids: &'a [GridLane],
     nodes: Vec<Node>,
@@ -707,10 +728,16 @@ impl AreaWriter<'_> {
         let e = &self.tiles[lane * self.per_lane + tile];
         let mut packed = vec![0; e.len as usize];
         read_at(file, &mut packed, e.offset)?;
-        let mut raw = self.schemas[lane].clone();
+        let (schema, packing) = &self.schemas[lane];
+        let mut raw = schema.clone();
         zstd::stream::copy_decode(&packed[..], &mut raw)?;
         let batch = StreamReader::try_new(Cursor::new(raw), None)?.next();
-        Ok(batch.ok_or_else(|| anyhow!("Tile {} cannot be read back", e.id))??)
+        let batch = batch.ok_or_else(|| anyhow!("Tile {} cannot be read back", e.id))??;
+        let Some(how) = *packing else {
+            return Ok(batch);
+        };
+        let columns = batch.columns().iter().map(|c| unpack(c, how));
+        Ok(RecordBatch::try_new(batch.schema(), columns.collect::<Result<_>>()?)?)
     }
 
     fn load(&self, file: &File, tile: usize) -> Result<TileRows> {
@@ -869,7 +896,7 @@ impl AreaWriter<'_> {
         let mut pieces = Vec::new();
         let mut piece = |lane: &Lane, at: u64, cols: Vec<ArrayRef>| -> Result<()> {
             let batch = RecordBatch::try_new(lane.schema.clone(), cols)?;
-            let p = compress_tile(&lane.schema, batch, tid, u32::MAX)?;
+            let p = compress_piece(&lane.schema, batch, lane.packing, tid, u32::MAX)?;
             pieces.push((at * LANE_STEP + tid, p.1, p.2));
             Ok(())
         };

@@ -125,8 +125,8 @@ A `v0.2` archive is still one PMTiles v3 file. It stores each column (or small g
 ```json
 "lanes": [
   {"name": "place", "kind": "columns", "schema": "<base64 Arrow schema>"},
-  {"name": "phot_g_mean_mag", "kind": "columns", "schema": "..."},
-  {"name": "area.by_mag", "kind": "area", "schema": "..."},
+  {"name": "phot_g_mean_mag", "kind": "columns", "schema": "...", "packing": "delta-shuffle"},
+  {"name": "area.by_mag", "kind": "area", "schema": "...", "packing": "delta-shuffle"},
   {"name": "groups.model", "kind": "groups", "schema": "..."}
 ]
 ```
@@ -142,6 +142,14 @@ A `v0.2` archive is still one PMTiles v3 file. It stores each column (or small g
    - Every tile that holds rows **MUST** have a piece in **every** column lane. All pieces of a tile have the same rows in the same order: highest priority first (§5.2).
    - On a map, `x_u16` and `y_u16` are together in one lane. There is no `z` column, because the tile's own zoom level gives it.
    - By default a writer **SHOULD** use one column per lane.
+6. **Packing.** A lane **MAY** have `"packing"`: `"shuffle"` or `"delta-shuffle"`. Without it, nothing is packed. Readers **MUST** reject any other value.
+   - Packing rearranges bytes before Zstd, so that Zstd finds more that repeats. Nothing is rounded, and no size changes: the Arrow message is the same except for the bytes in the value buffers.
+   - It applies to every column of the lane whose values are whole numbers, floating-point numbers, dates, times, timestamps or durations of $w = 2$, $4$ or $8$ bytes. Other columns, and all validity buffers, stay as they are.
+   - `"shuffle"`: in a column of $n$ values, byte $b$ of value $i$ (both from `0`, lowest byte first) is stored at position $b \cdot n + i$.
+   - `"delta-shuffle"`: first replace every value by its step from the one before, then shuffle. Read the bits of value $i$ as an unsigned whole number $a_i$ of $w$ bytes, with $a_{-1} = 0$. All steps wrap around at $2^{8w}$. With $d_i = a_i - a_{i-1}$, store $z_i = 2 d_i$ if $d_i < 2^{8w-1}$, and $z_i = 2 (2^{8w} - d_i) - 1$ otherwise.
+   - To undo it, collect the bytes of each $z_i$, then $d_i = (z_i \gg 1) \oplus (0 - (z_i \mathbin{\&} 1))$ and $a_i = a_{i-1} + d_i$. In JavaScript, `| 0` keeps 32-bit steps whole.
+   - Writers set values under a null to zero before packing.
+   - Writers **SHOULD** use `"delta-shuffle"` for the column that the rows are sorted by, for grid lanes (§7.5) and for group lanes (§7.6), and `"shuffle"` for other numbers. Places (`x_u16`, `y_u16`) gain less than 1%.
 
 ### 7.3 Stored values are the only input
 

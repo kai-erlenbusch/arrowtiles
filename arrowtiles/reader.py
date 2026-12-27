@@ -188,7 +188,7 @@ class ArrowTilesReader:
         return [tuple(tileid_to_zxy(tile_id)) for tile_id in self._tile_ids()]  # type: ignore[misc]
 
     def _decode_piece(self, lane: Lane, raw: bytes) -> pa.Table:
-        return ipc.open_stream(lane.schema_bytes + zstd_decompress(raw)).read_all()
+        return pa.Table.from_batches(lane.decode(zstd_decompress(raw)), schema=lane.schema)
 
     def _read_lanes(self, tile_id: int, columns: list[str] | None) -> pa.Table | None:
         """Join the pieces of one tile. Only the lanes that hold `columns` are read."""

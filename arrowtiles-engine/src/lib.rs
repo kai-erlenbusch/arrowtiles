@@ -18,6 +18,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use serde_json::json;
 
+mod packing;
 mod regions;
 mod summaries;
 
@@ -162,7 +163,22 @@ fn compress_tile(
     tid: u64,
     max_rows: u32,
 ) -> Result<PackedTile> {
-    let columns = batch.columns().iter().map(canonicalize_tile_column).collect();
+    compress_piece(schema, batch, None, tid, max_rows)
+}
+
+/// The same for one piece of a v0.2 tile, whose columns may be packed first.
+fn compress_piece(
+    schema: &Arc<Schema>,
+    batch: RecordBatch,
+    packing: Option<packing::Packing>,
+    tid: u64,
+    max_rows: u32,
+) -> Result<PackedTile> {
+    let columns = batch.columns().iter().map(canonicalize_tile_column);
+    let columns = match packing {
+        None => columns.collect(),
+        Some(how) => columns.map(|c| packing::pack(&c, how)).collect::<Result<_>>()?,
+    };
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
     let rows = u32::try_from(batch.num_rows())

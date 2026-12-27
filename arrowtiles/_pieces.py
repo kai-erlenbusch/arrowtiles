@@ -8,12 +8,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 from pmtiles.tile import deserialize_directory, find_tile
 
 LANE_STEP = 2**41  # above the largest PMTiles tile id at zoom 20
 MAX_LANES = 2048
 LANE_KINDS = ("columns", "area", "groups")
+PACKINGS = (None, "shuffle", "delta-shuffle")
 IPC_EOS = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 
 GetBytes = Callable[[int, int], bytes]
@@ -76,9 +78,49 @@ class Lane:
     kind: str
     schema_bytes: bytes
     schema: pa.Schema
+    packing: str | None = None
 
     def piece_id(self, tile_id: int) -> int:
         return self.index * LANE_STEP + tile_id
+
+    def decode(self, data: bytes) -> list[pa.RecordBatch]:
+        """The RecordBatches of a decompressed piece, with packed columns restored."""
+        batches = list(ipc.open_stream(self.schema_bytes + data))
+        if self.packing is None:
+            return batches
+        delta = self.packing == "delta-shuffle"
+        return [
+            pa.RecordBatch.from_arrays([_unpack(col, delta) for col in batch.columns], schema=batch.schema)
+            for batch in batches
+        ]
+
+
+def packed_width(t: pa.DataType) -> int | None:
+    """Bytes per value, for the types that `packing` applies to (SPEC.md §7.2)."""
+    if not (pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_temporal(t)):
+        return None
+    return t.bit_width // 8 if t.bit_width in (16, 32, 64) else None
+
+
+def _unpack(col: pa.Array, delta: bool) -> pa.Array:
+    width = packed_width(col.type)
+    if width is None or len(col) == 0:
+        return col
+    n = len(col)
+    validity, values = col.buffers()
+    packed = memoryview(values)[col.offset * width : (col.offset + n) * width]
+    out = bytearray(n * width)
+    for b in range(width):
+        out[b::width] = packed[b * n : (b + 1) * n]
+    restored = pa.py_buffer(out)
+    if delta:  # whole numbers that wrap around, so nothing is rounded
+        bits = {2: pa.uint16(), 4: pa.uint32(), 8: pa.uint64()}[width]
+        one = pa.scalar(1, bits)
+        steps = pa.Array.from_buffers(bits, n, [None, restored])
+        sign = pc.subtract(pa.scalar(0, bits), pc.bit_wise_and(steps, one))
+        steps = pc.bit_wise_xor(pc.shift_right(steps, one), sign)
+        restored = pc.cumulative_sum(steps).buffers()[1]
+    return pa.Array.from_buffers(col.type, n, [validity, restored], col.null_count)
 
 
 def parse_lanes(metadata: dict[str, Any]) -> list[Lane]:
@@ -96,6 +138,8 @@ def parse_lanes(metadata: dict[str, Any]) -> list[Lane]:
             raise ValueError(f"lanes[{index}].name must be a unique non-empty string, got {name!r}")
         if kind not in LANE_KINDS:
             raise ValueError(f"lanes[{index}].kind {kind!r} is unknown (expected one of {LANE_KINDS})")
+        if raw.get("packing") not in PACKINGS:
+            raise ValueError(f"lanes[{index}].packing {raw['packing']!r} is unknown (expected one of {PACKINGS[1:]})")
         if not isinstance(schema_b64, str) or not schema_b64:
             raise ValueError(f"lanes[{index}].schema is missing")
         try:
@@ -106,7 +150,7 @@ def parse_lanes(metadata: dict[str, Any]) -> list[Lane]:
         if len(schema_bytes) % 8 != 0 or schema_bytes[-8:] == IPC_EOS:
             raise ValueError(f"lanes[{index}].schema must be 8-byte aligned and have no EOS marker")
         names.add(name)
-        lanes.append(Lane(index, name, kind, schema_bytes, schema))
+        lanes.append(Lane(index, name, kind, schema_bytes, schema, raw.get("packing")))
     return lanes
 
 

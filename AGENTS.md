@@ -31,7 +31,7 @@ arrowtiles/
 ├── __main__.py              # CLI entry point (`arrowtiles build | validate | inspect`)
 ├── builder.py               # DuckDB SQL preflight, Pass 1/2 orchestration & `--resume` manifest
 ├── reader.py                # Reference reader for v0.1 and draft v0.2 (`list_tiles`, `read_tile`, `iter_tiles`, `read_block`, `read_area`, `read_groups`)
-├── _pieces.py               # Directory lookup, v0.2 lanes and the cell rule (SPEC §7)
+├── _pieces.py               # Directory lookup, v0.2 lanes, unpacking and the cell rule (SPEC §7)
 ├── validator.py             # SPEC archive validator (`validate_file` -> `ValidationResult`)
 ├── _validate_v02.py         # Draft v0.2 checks, called by `validator.py`
 └── _zstd.py                 # Zstandard decompression helper (Python 3.14+ stdlib compression.zstd + PyArrow fallback)
@@ -39,7 +39,8 @@ arrowtiles-engine/
 ├── Cargo.toml               # `arrowtiles_core` PyO3 cdylib (`arrow`, `parquet`, `pmtiles`, `fast_hilbert`, `rayon`, `zstd`)
 ├── src/lib.rs               # Tile compression + PMTiles archive writer
 ├── src/regions.rs           # Region-by-region build: scatter, top tiles, region tiles, repeated rows
-└── src/summaries.rs         # Draft v0.2: one lane per column, rows per group, counts and sums per area
+├── src/summaries.rs         # Draft v0.2: one lane per column, rows per group, counts and sums per area
+└── src/packing.rs           # Draft v0.2: rearranges the bytes of number columns before Zstd (SPEC §7.2)
 docs/
 ├── SPEC.md                  # Canonical wire-format specification (v0.1; §7 is the v0.2 draft)
 ├── BENCHMARK_parquet_vs_arrowtiles.md  # HTTP Range & browser decode benchmarks vs. GeoParquet/Parquet
