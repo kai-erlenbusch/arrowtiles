@@ -37,6 +37,8 @@ deepgraph adds many more dots, and one picture in which the map, the groups and 
 
 **Correction, later the same day:** the app is not limited to `.arrowtiles` files. This plan reads as if every table must first become one. Rule 3 only applies when an `.arrowtiles` file is used, and which other files the app opens, and how, still has to be planned.
 
+**Decided on 2026-12-28:** SiftLabs, as the app is called now, is its own app with marimo beside it. It is not built inside marimo. Antigravity's concept also leaves out SQLRooms, and I agree, so step 5 (the SQLRooms trial) would fall away. The owner has not confirmed that part. The review of Antigravity's concept, with a smaller first version, is in `2026-12-28_02`.
+
 ## What I tested today
 
 I flew all 2,835,490 LMSys rows from the map into groups, in a copy of deepgraph (`a390bdb`) on the Intel graphics. The places were worked out beforehand and stored in the test file.
