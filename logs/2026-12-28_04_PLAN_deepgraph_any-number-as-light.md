@@ -70,8 +70,32 @@ The colour can be a number or a category.
 - **`\0plain`** as a key in the list of matches is a shortcut of mine. Other code uses those keys as column names.
 - **Row filters** switch the filling off, as today. For random files, the factor per area would still be a fair estimate under a filter. Worth a test later.
 - **The ordinary average view stays.** It answers "how long are messages here?"; the new look answers "where are they, and how long?"
-- **Not tested:** light background, selections, moving between axes, the library size, speed on mains power, and their other browser tests.
+- **Not tested:** moving between axes, the library size, speed on mains power, and their other browser tests.
 - A faint edge is still visible in the zoomed topics view, much weaker than today's.
+
+## Added after Antigravity's review
+
+Antigravity suggested three improvements. I tested them on LMSys in my copy, same day.
+
+**1. A factor per cell instead of per area: yes, but keep the total.** My patch uses one factor for each part of a tile that is filled in. Zoomed in, 525,000 of 2.2 million messages loaded:
+
+| | Total light | Typical error of a 20 pixel block | Largest false step between neighbouring columns |
+| --- | ---: | ---: | ---: |
+| One factor per area (my patch) | 100.0% | 3.5% | 3.5% |
+| One factor per cell | 102.7% | 2.8% | 2.8% |
+| Per cell, smoothed, then scaled to the exact total | 100.0% | 2.5% | 2.0% |
+
+The plain version shows too much light: cells with hidden but no loaded rows give theirs to nobody, and blending between cells adds some. It would fail "Done when" 1. The third version adds up all and loaded light over 5 by 5 cells, pulls cells with few loaded rows towards the factor of the area, and scales the area to its exact total. Code: `sampleGain: 'local'` in `logs/assets/2026-12-28_light-factor-per-cell.patch`. The faint edge gets weaker but does not go away: one side has fewer, brighter dots.
+
+**2. Selections are not brightened twice.** Each pass only touches its own side of the selection. With a rectangle and the rest dimmed, both passes together show 1,905,995 messages; without a selection it is 1,906,011. Keep this as a test, also for a lasso.
+
+**3. Light background: it already draws colour on white, but faint dots turn grey.** The colour is darkened and then also mixed with white. Dividing the colour by its brightness before mixing keeps the hue (`srgbFg / lum`, mixed by `lum`). It then looks right but pale, so sparse dots need a little more strength. The dimmed and selected passes need the same change.
+
+**4. Converting the palette to linear light works.** With `saturation: 1` the LMSys picture looks nearly the same as with my 2.2 by eye. Two cautions: Gaia uses the same colour function with 2.7, so its colours change unless the conversion is a setting or Gaia is tuned again. And the smooth filled cells get their colours in `evaluateWorkerColorRampRgb`, which needs the same conversion.
+
+Picture for 3 and 4: `logs/assets/2026-12-28_legend-colours-and-light-background.png`.
+
+**A limit to state in the docs:** counting rows works with every file built with `--area auto`. Light from a number column needs the sums of that column in the file, and `auto` only adds the colour column.
 
 ## Done when
 
