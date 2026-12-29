@@ -69,7 +69,16 @@ The plan left filters open. This closes that point.
 
 ### 3. Many rows on one exact place
 
-With 45% of the rows on five exact places, the light in the wrong place is 21.5% (few rows loaded). A few neighbours of such a place shine up to 53 times too bright. Only one row per zoom level is loaded for such a place, and its light goes to whatever lies nearby. Maps where addresses are rounded to a city centre look like this. With many rows loaded a stacked pixel is also full, so 15% of the total is missing; that cannot be seen. I have no tested fix.
+With 45% of the rows on five exact places, the light in the wrong place is 21.5% (few rows loaded). A few neighbours of such a place shine up to 53 times too bright. Only one row per zoom level is loaded for such a place, and its light goes to whatever lies nearby. With many rows loaded a stacked pixel is also full, so 15% of the total is missing; that cannot be seen. I have no tested fix.
+
+**Corrected the same day:** I first wrote that maps with addresses rounded to a city centre look like this. I had not tested that, and it is wrong for two realistic made-up tables of 1.2 million rows with 300 cities of very different sizes. The totals there are within 0.1% to 0.3%:
+
+| Table | Light in the wrong place, few rows loaded | Many rows loaded | Worst place |
+| :-- | --: | --: | :-- |
+| 60% of the rows on city centres, the rest spread around them | 2.7% | 1.2% | about 1.5 times too bright |
+| 45% on city centres, the rest evenly over the country | 6.0% | 1.2% | about 4.5 times too bright |
+
+So only extreme tables are clearly wrong. Giving each busy cell its own factor hardly helped (6.0% became 5.7%), and in the extreme table it made the total 45% too bright.
 
 ### 4. The size limit
 
