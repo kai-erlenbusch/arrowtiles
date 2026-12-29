@@ -122,6 +122,9 @@ DUCKDB_NUMERIC_TYPES = DUCKDB_INTEGER_TYPES | frozenset(
 
 # Types that can be added up in the sums of v0.2: whole numbers and floats in Arrow too
 _SUMMABLE_TYPES = (DUCKDB_INTEGER_TYPES - {"HUGEINT"}) | {"FLOAT", "REAL", "DOUBLE"}
+# Number columns that `area="auto"` adds up. The others still have the row count. With 30 million rows,
+# 8 sums make the build 2 to 4% longer, and 16 about 30%.
+MAX_AUTO_SUMS = 8
 
 DUCKDB_TEMPORAL_TYPES = frozenset(
     {
@@ -1339,11 +1342,11 @@ def build_generic(
     """Build a spec-compliant .arrowtiles archive from Parquet file(s) or glob.
 
     `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds the rows per
-    group. `area` then adds counts and sums of the rows below each tile: "none" (default), "auto"
-    (the row count, and the sum of the default colour column if it is a number), or your own sums in
-    the form of SPEC.md §7.5 without lane numbers.
+    group. `area` then adds counts and sums of the rows below each tile: "auto" (default: the row
+    count, and the sums of up to 8 number columns, the default colour column first), "none", or your
+    own sums in the form of SPEC.md §7.5 without lane numbers.
     """
-    area = _area_option(area, format_version, "none")
+    area = _area_option(area, format_version, "auto")
     if not (1 <= int(max_categories) <= MAX_CATEGORIES_CAP):
         raise ValueError(f"max_categories must be in 1..{MAX_CATEGORIES_CAP}, got {max_categories}")
     if resume and temp_dir is None:
@@ -1762,14 +1765,18 @@ def build_generic(
         """
 
         if area == "auto":
+
+            def summable(col: str) -> bool:
+                stored = "FLOAT" if col in downcast_float32_cols else col_type_map[col]
+                if col in categorical_columns or ArrowTilesBuilder._base_duckdb_type(stored) not in _SUMMABLE_TYPES:
+                    return False
+                stat = stats_dict[col]  # A sum must fit in a Float64
+                return math.isfinite(max(abs(stat["min"]), abs(stat["max"])) * valid_rows)
+
             colour = view_dict.get("colorField")
-            stored = "FLOAT" if colour in downcast_float32_cols else col_type_map.get(str(colour), "")
-            summable = (
-                colour in payload_cols
-                and colour not in categorical_columns
-                and ArrowTilesBuilder._base_duckdb_type(stored) in _SUMMABLE_TYPES
-            )
-            area = {"grids": [{"sums": [{"name": colour, "column": colour}] if summable else []}]}
+            by_use = sorted(payload_cols, key=lambda col: col != colour)  # The colour column first
+            summed = [col for col in by_use if summable(col)][:MAX_AUTO_SUMS]
+            area = {"grids": [{"sums": [{"name": col, "column": col} for col in summed]}]}
 
         return builder.build(
             input_query=generic_query,

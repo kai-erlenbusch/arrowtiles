@@ -59,6 +59,7 @@ tests/                       # Pytest unit, determinism, completeness & spec-gat
    - While `major == 0`, readers and validators **must** reject any `minor` above the highest they implement. Python reader and validator: `"0.2"` (draft, SPEC §7) accepted, `"0.3"` rejected. The builder writes `"0.1"` by default and `"0.2"` with `--format 0.2`, and deepgraph rejects `"0.2"` until its loader supports it.
    - v0.2 readers and validators **must** skip a lane whose `kind` they do not know, keep its position, and not check its schema, packing or pieces (SPEC §7.2). The validator warns. Additions a viewer can ignore stay `"0.2"`; anything it must understand to draw the rows needs a new required feature or version (SPEC §7.7).
    - v0.2 counts, sums and cells **must** be computed from the stored values, never the source values (SPEC §7.3). `arrowtiles-engine/src/summaries.rs` reads them back from the finished tiles and always adds in the same order. Do not add up in the order in which threads finish.
+   - A v0.2 build stores the row counts and the sums of up to 8 number columns unless `--area none` is given (SPEC §7.5.8). A column that cannot be added up is left out of the sums and **must not** stop the build.
    - Changes for v0.2 **must not** change the bytes of a v0.1 build.
    - `"tiling"` defaults to `"quadtree-2d"` when omitted; unknown tiling identifiers **must** be rejected.
    - `"required_features"` (`string[]`, `[]` or omitted in `v0.1`) **must** reject non-array values or any unrecognized feature string.

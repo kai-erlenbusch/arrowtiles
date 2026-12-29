@@ -215,8 +215,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--area",
         default=None,
-        help="Counts and sums of the rows below each tile, with --format 0.2: none (default), auto (default "
-        "for --preset gaia), or JSON as in SPEC.md section 7.5 without lane numbers",
+        help="Counts and sums of the rows below each tile, with --format 0.2: auto (default: the row count and the "
+        "sums of up to 8 number columns), none, or JSON as in SPEC.md section 7.5 without lane numbers",
     )
     p_build.add_argument("--memory-limit", default="40GB")
     p_build.add_argument("--temp-dir", default=None)

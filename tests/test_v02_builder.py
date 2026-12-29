@@ -370,10 +370,12 @@ def test_presets_and_command_line(tmp_path: Path) -> None:
     assert described() is None and validate_file(out).ok
 
     table = ["build", "--input", str(stars), "--output", str(out), "--x-col", "ra", "--y-col", "dec", "--tile-capacity", "300"]
-    assert main([*table, "--format", "0.2"]) == 0 and described() is None
-    assert main([*table, "--format", "0.2", "--area", "auto"]) == 0 and validate_file(out).ok
-    colour = "phot_g_mean_mag"  # the first number column
-    assert described() == {"cells": 32, "grids": [{"sums": [{"name": colour, "column": colour}]}]}
+    assert main([*table, "--format", "0.2", "--area", "none"]) == 0 and described() is None and validate_file(out).ok
+    every = [{"name": c, "column": c} for c in ("phot_g_mean_mag", "bp_rp", "teff_gspphot")]
+    assert main([*table, "--format", "0.2"]) == 0 and validate_file(out).ok
+    assert described() == {"cells": 32, "grids": [{"sums": every}]}
+    default = _sha(out)
+    assert main([*table, "--format", "0.2", "--area", "auto"]) == 0 and _sha(out) == default
     # `lane` is ignored, so what `inspect` prints can be used again
     mine = {"cells": 4, "grids": [{"lane": 7, "sums": [{"name": "b", "column": "bp_rp", "lane": 9}]}]}
     assert main([*table, "--format", "0.2", "--area", json.dumps(mine)]) == 0 and validate_file(out).ok
@@ -381,6 +383,33 @@ def test_presets_and_command_line(tmp_path: Path) -> None:
     assert main(table) == 0
     with ArrowTilesReader(out) as r:
         assert r.metadata()["version"] == "0.1" and "lanes" not in r.metadata()
+
+
+def test_counts_and_sums_by_default(tmp_path: Path) -> None:
+    """Up to 8 number columns, the colour column first. A column that cannot be added up does not stop the build."""
+    table, out = tmp_path / "wide.parquet", tmp_path / "wide.arrowtiles"
+    more = ", ".join(f"id % {i + 2} AS n{i:02}" for i in range(20))
+    duckdb.sql(
+        f"""COPY (SELECT x, y, kind, id % 2 = 0 AS yes, DATE '2026-01-01' + (id % 9)::INTEGER AS day, NULL::DOUBLE AS nothing,
+                         CASE WHEN id % 5 = 0 THEN 'inf'::DOUBLE ELSE v END AS endless, 1e306 * mag AS huge,
+                         (mag * 7)::DECIMAL(9, 2) AS price, {more} FROM ({QUERY}))
+            TO '{table.as_posix()}' (FORMAT PARQUET)"""
+    )
+
+    def sums(**kw: Any) -> list[str]:
+        build_generic(table, out, x_col="x", y_col="y", max_capacity=300, format_version="0.2", show_progress=False, **kw)
+        assert validate_file(out).ok
+        with ArrowTilesReader(out) as r:
+            grid = r.metadata()["area"]["grids"][0]
+            assert r.read_area(0, 0, 0) is not None and "split" not in grid
+            return [s["column"] for s in grid["sums"]]
+
+    assert sums() == ["nothing", "endless", *(f"n{i:02}" for i in range(6))]
+    assert sums(custom_config='{"colorField": "n19"}')[:3] == ["n19", "nothing", "endless"]
+    assert sums(custom_config='{"colorField": "kind"}')[0] == "nothing"
+    assert sums(columns=["kind", "yes"]) == []  # no number column: the row count alone
+    with ArrowTilesReader(out) as r:
+        assert sum(r.read_area(0, 0, 0)["n"].to_pylist()) == ROWS
 
 
 @pytest.mark.parametrize(
