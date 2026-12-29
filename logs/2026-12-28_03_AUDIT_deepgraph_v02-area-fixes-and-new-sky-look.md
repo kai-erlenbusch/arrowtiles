@@ -67,10 +67,7 @@ Picture: `logs/assets/2026-12-28_check_long-server-failure.png`.
 
 Same 5.5 million stars, same view, runs taken in turns: about 12 frames a second in the new look, 34 to 38 in today's look, 31 in the temperature view.
 
-The cause is `splat_linear_flux_star` in `src/core/ComputeRasterizer.ts`. It spreads almost every star over 16 to 25 pixels or more, with several steps for each of three colours. Today's look mostly writes one pixel. As a trial I spread the stars less widely: that gave 15 to 24 frames a second. It proves the cause but is not a finished fix, because I did not compare the pictures closely.
-
-**Fix:** write faint, small stars to fewer pixels and keep the wide spread for bright ones.
-**Done when:** the new look reaches at least 25 frames a second where today's look reaches 35 and the picture stays within 1% of the present one (both limits are my own guess).
+**Corrected later the same day.** I first gave the wide spread of each star as the only cause. In this view the stars are not spread widely at all. The main cost here is a safety check in `splat_linear_flux_ch`: it reads each pixel before every addition. The wide spread matters only when zoomed in further, as at Omega Centauri. Single-frame times and a tested fix are in [`2026-12-28_04`](2026-12-28_04_PLAN_deepgraph_any-number-as-light.md), points 5 and 6.
 
 ### 3. A faint square beside 47 Tucanae
 
