@@ -22,7 +22,7 @@ A trial in my copy fixes both problems: `logs/assets/2026-12-29_brightness-from-
 | --- | --- |
 | 1. Totals within 0.5% | Holds. LMSys rows -0.01% and +0.15%, tokens -0.02% and +0.31% (few and many rows loaded). Shop sales 0.00% and +0.06%, revenue with empty values and outliers -0.03% and +0.06% |
 | 2. No square in the topics overview | Holds, and none when zoomed in. The old look shows one |
-| 3. Gaia within 1 of 255 steps | Holds. Eight places and the full sky: 0.00 to 0.41 on average. Triangulum, which they did not test: 0.52; its brightest dots lose a one-pixel rim, no dot disappears. Temperature, speed and the colour-brightness diagram: no pixel changed |
+| 3. Gaia within 1 of 255 steps | Holds. Seven places and the full sky: 0.00 to 0.41 on average. Triangulum, which they did not test: 0.52; its brightest dots lose a one-pixel rim, no dot disappears. Temperature, speed and the colour-brightness diagram: no pixel changed |
 | 4. Omega Centauri in half the time | Holds. 52 ms before, 17 to 19 ms now. Large Magellanic Cloud 45 to 47 ms before, 28 ms now |
 | 5. A category reaches its legend colour | **Only on dark, for one colour.** See problem 1 |
 | 6. No star words in the engine | Holds |
