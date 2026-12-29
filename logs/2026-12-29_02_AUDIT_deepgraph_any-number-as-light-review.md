@@ -61,7 +61,7 @@ Their test looks for the best-matching pixel of a single category on dark, with 
 | LMSys, turns 1 to 3 | 19.3% | 13.6% | 99.8%, 2.3% |
 | Items as light, no sums in the file | 8.3% | 9.7% | 100.2%, 1.4% |
 
-"In the wrong place" compares 1,440 blocks of the screen with the true counts. Automatic brightness hides the low total, but single blocks are up to 4.7 times too bright. By default a file has sums for one column only, so most number columns are affected.
+"In the wrong place" compares 1,440 blocks of the screen with the true counts. Automatic brightness hides the low total, but single blocks are up to 4.7 times too bright. With `--area auto` a file has sums for one column only, so most number columns are affected. Without `--area` a 0.2 file has no counts or sums at all, and that is the default outside the Gaia preset.
 
 **Trial:** use the row counts, which are in every file built with `--area auto`, as the factor. This is an estimate: it is fair because rows are in random order, which the engine already checks for.
 
