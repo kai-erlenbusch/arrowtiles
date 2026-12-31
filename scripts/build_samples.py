@@ -1,4 +1,4 @@
-"""Generate local gitignored v0.1 sample archives (< 20 MB each) under `samples/`.
+"""Generate local gitignored sample archives (< 20 MB each) under `samples/` (v0.1 by default, or `--format 0.2`).
 
 Per D6, binary `.arrowtiles` files are never committed to Git. Run:
     python scripts/build_samples.py
@@ -61,6 +61,7 @@ def build_all_samples(
     *,
     include_lmsys_full: bool = False,
     build_d7_comparison: bool = False,
+    format_version: str = "0.1",
 ) -> dict[str, dict]:
     import hashlib
     import shutil
@@ -111,6 +112,7 @@ def build_all_samples(
                 max_zoom=7,
                 memory_limit="4GB",
                 temp_dir=str(tmp_dir / "duck_tmp"),
+                format_version=format_version,
                 show_progress=False,
             )
         finally:
@@ -152,6 +154,7 @@ def build_all_samples(
                 max_zoom=8,
                 memory_limit="4GB",
                 temp_dir=str(tmp_dir),
+                format_version=format_version,
                 custom_config=json.dumps(
                     {
                         "colorField": "model",
@@ -197,6 +200,7 @@ def build_all_samples(
                     max_zoom=14,
                     memory_limit="16GB",
                     temp_dir=duck_tmp,
+                    format_version="0.1",
                     custom_config=json.dumps(
                         {
                             "colorField": "model",
@@ -249,6 +253,7 @@ def build_all_samples(
                         max_zoom=14,
                         memory_limit="16GB",
                         temp_dir=duck_tmp,
+                        format_version=format_version,
                         custom_config=json.dumps(
                             {
                                 "colorField": "clusters_14",
@@ -284,7 +289,7 @@ def build_all_samples(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build local v0.1 sample .arrowtiles archives")
+    parser = argparse.ArgumentParser(description="Build local sample .arrowtiles archives (v0.1 default or --format 0.2)")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -301,11 +306,19 @@ def main() -> int:
         action="store_true",
         help="Build full 2.84M-row LMSys D7 comparison pair (even_coverage vs proportional, random seed=42)",
     )
+    parser.add_argument(
+        "--format",
+        dest="format_version",
+        choices=("0.1", "0.2"),
+        default="0.1",
+        help="Archive format version for sample fixtures (default: 0.1 for viewer regression parity)",
+    )
     args = parser.parse_args()
     summary = build_all_samples(
         args.output_dir,
         include_lmsys_full=args.include_lmsys_full,
         build_d7_comparison=args.build_d7_comparison,
+        format_version=args.format_version,
     )
     print(json.dumps(summary, indent=2))
     return 0

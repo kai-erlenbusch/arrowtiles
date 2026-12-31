@@ -1,4 +1,4 @@
-"""ArrowTiles archive validator for v0.1 and draft v0.2 (with v0.0 legacy compatibility mode)."""
+"""ArrowTiles archive validator for v0.1 and v0.2 (with v0.0 legacy compatibility mode)."""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ def validate_file(
     max_exact_rowid_check: int = 20_000_000,
     max_tiles_to_scan: int | None = None,
 ) -> ValidationResult:
-    """Validate an `.arrowtiles` file against SPEC.md v0.1 or draft v0.2 (or v0.0 compatibility rules)."""
+    """Validate an `.arrowtiles` file against SPEC.md v0.1 or v0.2 (or v0.0 compatibility rules)."""
     archive_path = Path(path)
     errors: list[str] = []
     warnings_list: list[str] = []
@@ -340,13 +340,13 @@ def validate_file(
             if not is_legacy:
                 tiling_val = metadata.get("tiling")
                 tilings = ("quadtree-2d", "rows") if is_v02 else ("quadtree-2d",)
-                if tiling_val not in tilings and (tiling_val is not None or (is_v02 and "tiling" in metadata)):
+                if "tiling" in metadata and tiling_val not in tilings:
                     errors.append(
                         f"Unsupported metadata.tiling {tiling_val!r} (v{ver} supports {', '.join(map(repr, tilings))})"
                     )
 
                 req_features = metadata.get("required_features")
-                if req_features is not None:
+                if "required_features" in metadata:
                     if not isinstance(req_features, list) or not all(
                         isinstance(f, str) for f in req_features
                     ):
@@ -616,18 +616,19 @@ def validate_file(
                                         f"Categorical stats column '{col_name}' missing from arrow_schema"
                                     )
                                 else:
-                                    cats = col_stat.get("categories", [])
-                                    if isinstance(cats, list) and len(cats) > 0:
-                                        categorical_limits[col_name] = len(cats)
-                                    expected_pa = (
-                                        pa.uint8() if len(cats) <= 256 else pa.uint16()
-                                    )
-                                    actual_pa = schema.field(c_idx).type
-                                    if actual_pa != expected_pa:
-                                        errors.append(
-                                            f"Categorical column '{col_name}' ({len(cats)} categories) "
-                                            f"must have type {expected_pa}, found {actual_pa}"
+                                    cats = col_stat.get("categories")
+                                    if isinstance(cats, list):
+                                        if len(cats) > 0:
+                                            categorical_limits[col_name] = len(cats)
+                                        expected_pa = (
+                                            pa.uint8() if len(cats) <= 256 else pa.uint16()
                                         )
+                                        actual_pa = schema.field(c_idx).type
+                                        if actual_pa != expected_pa:
+                                            errors.append(
+                                                f"Categorical column '{col_name}' ({len(cats)} categories) "
+                                                f"must have type {expected_pa}, found {actual_pa}"
+                                            )
 
             # 4. Streaming Tile Payload & Invariant Verification
             tile_count = 0

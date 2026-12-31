@@ -212,7 +212,7 @@ fn compress_piece(
         .map_err(|e| anyhow::anyhow!("Zstd compression failed: {}", e))?;
     if compressed.len() > MAX_COMPRESSED_TILE_BYTES {
         anyhow::bail!(
-            "Compressed tile {} ({} bytes) exceeds 64 MiB ArrowTiles v0.1 limit",
+            "Compressed tile {} ({} bytes) exceeds 64 MiB ArrowTiles limit",
             tid,
             compressed.len()
         );
@@ -243,7 +243,7 @@ fn export_schema_for(input: &Schema) -> Result<Arc<Schema>> {
         }
         if matches!(f.data_type(), DataType::Dictionary(_, _)) {
             anyhow::bail!(
-                "Column '{}' uses Arrow DictionaryType, which is forbidden in ArrowTiles v0.1 (use UInt8/UInt16 category codes)",
+                "Column '{}' uses Arrow DictionaryType, which is forbidden in ArrowTiles (use UInt8/UInt16 category codes)",
                 name
             );
         }

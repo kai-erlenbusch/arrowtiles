@@ -1,4 +1,4 @@
-"""Checks for draft v0.2 archives: lanes, blocks, stored sums and group counts (SPEC.md §7)."""
+"""Checks for v0.2 archives: lanes, blocks, stored sums and group counts (SPEC.md §7)."""
 
 from __future__ import annotations
 
@@ -117,7 +117,10 @@ class V02Validator:
         if rows is None:
             return self.scan
         self._check_totals(rows)
-        if self.meta.get("total_rows", 0) > self.max_exact_rows:
+        total_rows = self.meta.get("total_rows")
+        if not _is_int(total_rows):
+            return self.scan
+        if total_rows > self.max_exact_rows:
             self.warnings.append(
                 f"More than {self.max_exact_rows:,} rows: row ids across tiles, block order, stored sums "
                 "and group counts were not recomputed"
@@ -141,14 +144,17 @@ class V02Validator:
         required = {"row_id": pa.uint64()}
         if self.is_map:
             required |= {"x_u16": pa.uint16(), "y_u16": pa.uint16()}
+        required_ok = True
         for name, want in required.items():
             lane = self.columns.get(name)
             if lane is None:
                 self.errors.append(f"Required column '{name}' is in no lane")
+                required_ok = False
                 continue
             field = lane.schema.field(name)
             if field.type != want or field.nullable:
                 self.errors.append(f"Column '{name}' must be non-nullable {want}")
+                required_ok = False
         if self.is_map:
             x_lane, y_lane = self.columns.get("x_u16"), self.columns.get("y_u16")
             if x_lane is not None and y_lane is not None and x_lane.index != y_lane.index:
@@ -188,9 +194,12 @@ class V02Validator:
                     or not all(_is_int(c) and c >= 0 for c in counts)
                 ):
                     self.errors.append(f"stats['{name}'].counts must have one whole number per category")
-                elif _is_int(stat.get("null_count")) and sum(counts) + stat["null_count"] != self.meta.get("total_rows"):
+                elif _is_int(stat.get("null_count")) and (
+                    not _is_int(self.meta.get("total_rows"))
+                    or sum(counts) + stat["null_count"] != self.meta.get("total_rows")
+                ):
                     self.errors.append(f"stats['{name}'].counts and null_count do not add up to total_rows")
-        return required.keys() <= self.columns.keys()
+        return required_ok
 
     def _read_directory(self) -> bool:
         """Collect the pieces of every lane and check their order. Of unknown lanes, check only the order."""
@@ -360,7 +369,8 @@ class V02Validator:
                 used.append(item.get("lane"))
                 if lane is None:
                     continue
-                value = pa.float64() if "sum" in lane.schema.names and lane.schema.field("sum").type == pa.float64() else pa.float32()
+                sum_idx = lane.schema.names.index("sum") if "sum" in lane.schema.names else -1
+                value = pa.float64() if sum_idx >= 0 and lane.schema.field(sum_idx).type == pa.float64() else pa.float32()
                 want_sum: dict[str, tuple[tuple[pa.DataType, ...], bool]] = {"sum": ((value,), False)}
                 if "n" in lane.schema.names:
                     want_sum["n"] = ((pa.uint32(),), False)
@@ -441,11 +451,18 @@ class V02Validator:
 
     def _read_rows(self) -> pa.Table | None:
         """Read every tile, check it, and return the columns needed later (or `None` if unusable)."""
-        keep = self._needed_columns() if self.meta.get("total_rows", 0) <= self.max_exact_rows else []
+        total_rows = self.meta.get("total_rows")
+        keep = self._needed_columns() if _is_int(total_rows) and total_rows <= self.max_exact_rows else []
         stats = self.meta.get("stats") if isinstance(self.meta.get("stats"), dict) else {}
         self.nulls = dict.fromkeys(self.columns, 0)
         self.counts: dict[str, dict[int, int]] = {
-            n: {} for n, s in stats.items() if isinstance(s, dict) and s.get("type") == "categorical" and n in self.columns
+            n: {}
+            for n, s in stats.items()
+            if isinstance(s, dict)
+            and s.get("type") == "categorical"
+            and isinstance(s.get("categories"), list)
+            and n in self.columns
+            and self.columns[n].schema.field(n).type in (pa.uint8(), pa.uint16())
         }
         kept: list[pa.Table] = []
         broken = False
@@ -507,7 +524,7 @@ class V02Validator:
             self.errors.append(f"{label} has {rows} rows, more than the {limit} allowed at its zoom level")
 
     def _check_totals(self, rows: pa.Table) -> None:
-        if self.scan.total_rows != self.meta.get("total_rows"):
+        if not _is_int(self.meta.get("total_rows")) or self.scan.total_rows != self.meta.get("total_rows"):
             self.errors.append(
                 f"Sum of tile rows ({self.scan.total_rows}) != metadata.total_rows ({self.meta.get('total_rows')})"
             )
@@ -515,7 +532,7 @@ class V02Validator:
         for name, stat in stats.items():
             if not isinstance(stat, dict) or name not in self.columns:
                 continue
-            if stat.get("null_count") != self.nulls[name]:
+            if not _is_int(stat.get("null_count")) or stat.get("null_count") != self.nulls[name]:
                 self.errors.append(
                     f"Column '{name}' has {self.nulls[name]} nulls, but stats say {stat.get('null_count')}"
                 )
@@ -633,7 +650,19 @@ class V02Validator:
             return f"CASE WHEN isfinite({value}) THEN {value} END"
 
         split = grid.get("split")
-        ranges = f"floor(({number(split['column'])}) / {float(split['step'])!r})::BIGINT" if split else "NULL::BIGINT"
+        if split:
+            raw_pos = f"floor(({number(split['column'])}) / {float(split['step'])!r})"
+            oob = con.execute(
+                f"SELECT count(*) FROM r WHERE ({raw_pos}) < -32768 OR ({raw_pos}) > 32767"
+            ).fetchone()[0]
+            if oob:
+                self.errors.append(
+                    f"{label}.split: {oob} row(s) of '{split['column']}' do not fit in an Int16 range with step {split['step']}"
+                )
+                return
+            ranges = f"({raw_pos})::BIGINT"
+        else:
+            ranges = "NULL::BIGINT"
         selects, tests = [], []
         for k, item in enumerate(sums):
             value = number(item["column"]) if item.get("column") is not None else "1::DOUBLE"

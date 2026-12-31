@@ -1,10 +1,10 @@
 [package]
 name = "arrowtiles_core"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 authors = ["Kai Erlenbusch <erlenbusch@uchicago.edu>"]
 license = "Apache-2.0"
-description = "Rust PyO3 bucketing and Zstd PMTiles packing core for ArrowTiles v0.1"
+description = "Rust PyO3 bucketing and Zstd PMTiles packing core for ArrowTiles v0.1 and v0.2"
 homepage = "https://github.com/kai-erlenbusch/arrowtiles"
 repository = "https://github.com/kai-erlenbusch/arrowtiles"
 

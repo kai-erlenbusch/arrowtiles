@@ -1,4 +1,4 @@
-"""ArrowTiles reference Python reader for v0.1 and draft v0.2 (with v0.0 legacy compatibility warning)."""
+"""ArrowTiles reference Python reader for v0.1 and v0.2 (with v0.0 legacy compatibility warning)."""
 
 from __future__ import annotations
 
@@ -70,15 +70,15 @@ def check_spec_version(metadata: dict[str, Any], path_label: str = "<archive>") 
 
     tiling = metadata.get("tiling")
     tilings = SUPPORTED_TILINGS.get(minor, ("quadtree-2d",))
-    if tiling is None and minor >= 2:
+    if minor >= 2 and "tiling" not in metadata:
         raise ValueError(f"Missing ArrowTiles tiling in '{path_label}' (required since v0.2)")
-    if tiling is not None and tiling not in tilings:
+    if "tiling" in metadata and tiling not in tilings:
         raise ValueError(
             f"Unsupported ArrowTiles tiling {tiling!r} in '{path_label}' (reader supports {', '.join(map(repr, tilings))})"
         )
 
     req_features = metadata.get("required_features")
-    if req_features is not None:
+    if "required_features" in metadata:
         if not isinstance(req_features, list) or not all(isinstance(f, str) for f in req_features):
             raise ValueError(
                 f"Invalid ArrowTiles required_features {req_features!r} in '{path_label}' (expected list of strings)"
@@ -89,7 +89,7 @@ def check_spec_version(metadata: dict[str, Any], path_label: str = "<archive>") 
             raise ValueError(
                 f"Unsupported ArrowTiles required_features {unknown!r} in '{path_label}' (v{ver} supports {sorted(supported) or 'none'})"
             )
-    if minor >= 2 and "lanes" not in (req_features or []):
+    if minor >= 2 and (not isinstance(req_features, list) or "lanes" not in req_features):
         raise ValueError(f"ArrowTiles {ver!r} archive '{path_label}' must list 'lanes' in required_features")
 
     return False, ver
@@ -382,6 +382,16 @@ class ArrowTilesReader:
             return None
         return self._finish_table(table, 0, 0, 0, decode_coords=False, decode_categories=decode_categories)
 
+    def _summary_lane(self, ref: Any, kind: str, label: str) -> Lane:
+        if (
+            not isinstance(ref, int)
+            or isinstance(ref, bool)
+            or not 0 <= ref < len(self._lanes)
+            or self._lanes[ref].kind != kind
+        ):
+            raise ValueError(f"{label} in '{self.path}' does not reference a valid '{kind}' lane ({ref!r})")
+        return self._lanes[ref]
+
     def read_area(self, z: int, x: int, y: int, *, grid: int = 0) -> pa.Table | None:
         """Counts and sums of all rows in a tile's area (SPEC.md §7.5).
 
@@ -391,15 +401,29 @@ class ArrowTilesReader:
         area = self._metadata.get("area") if self._lanes else None
         if not isinstance(area, dict):
             raise ValueError(f"'{self.path}' has no stored sums")
-        spec = area["grids"][grid]
+        grids = area.get("grids")
+        if (
+            not isinstance(grids, list)
+            or not isinstance(grid, int)
+            or isinstance(grid, bool)
+            or not 0 <= grid < len(grids)
+            or not isinstance(grids[grid], dict)
+        ):
+            raise ValueError(f"Invalid area grid index {grid!r} in '{self.path}'")
+        spec = grids[grid]
         tile_id = zxy_to_tileid(int(z), int(x), int(y))
-        lane = self._lanes[spec["lane"]]
+        lane = self._summary_lane(spec.get("lane"), "area", f"area.grids[{grid}]")
         raw = self._index.get(lane.piece_id(tile_id))
         if raw is None:
             return None
         table = self._decode_piece(lane, raw)
-        for item in spec.get("sums", []):
-            lane = self._lanes[item["lane"]]
+        sums = spec.get("sums", [])
+        if not isinstance(sums, list):
+            raise ValueError(f"area.grids[{grid}].sums in '{self.path}' is not a list")
+        for item in sums:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+                raise ValueError(f"Invalid sum entry in area.grids[{grid}] of '{self.path}'")
+            lane = self._summary_lane(item.get("lane"), "area", f"area.grids[{grid}] sum {item['name']!r}")
             raw = self._index.get(lane.piece_id(tile_id))
             part = None if raw is None else self._decode_piece(lane, raw)
             if part is None or part.num_rows != table.num_rows:
@@ -411,9 +435,9 @@ class ArrowTilesReader:
     def read_groups(self, column: str) -> pa.Table:
         """Rows of each group in each tile: `tile`, `code`, `n` (SPEC.md §7.6)."""
         groups = self._metadata.get("groups") if self._lanes else None
-        if not isinstance(groups, dict) or column not in groups:
+        if not isinstance(groups, dict) or column not in groups or not isinstance(groups[column], dict):
             raise ValueError(f"'{self.path}' has no group counts for {column!r}")
-        lane = self._lanes[groups[column]["lane"]]
+        lane = self._summary_lane(groups[column].get("lane"), "groups", f"groups[{column!r}]")
         raw = self._index.get(lane.piece_id(0))
         if raw is None:
             raise ValueError(f"Lane '{lane.name}' of '{self.path}' is empty")

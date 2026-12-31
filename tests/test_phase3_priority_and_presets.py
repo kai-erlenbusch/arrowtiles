@@ -165,6 +165,7 @@ def test_default_seeded_random_priority_and_splitmix64_ranking(tmp_path: Path) -
         assert mdef["stats"]["cluster_id"] == {
             "type": "categorical",
             "categories": ["0", "1", "2", "3", "4"],
+            "counts": [100, 100, 100, 100, 100],
             "null_count": 0,
         }
         assert rdef.schema().field("cluster_id").type == pa.uint8()
@@ -433,11 +434,13 @@ def test_sparse_utinyint_usmallint_categorical_cols(tmp_path: Path) -> None:
         assert meta["stats"]["sparse_u8"] == {
             "type": "categorical",
             "categories": ["10", "20", "30"],
+            "counts": [25, 25, 25],
             "null_count": 25,
         }
         assert meta["stats"]["sparse_u16"] == {
             "type": "categorical",
             "categories": ["100", "250", "1000"],
+            "counts": [34, 33, 33],
             "null_count": 0,
         }
         root_raw = reader.read_tile(0, 0, 0, decode_categories=False)
@@ -496,9 +499,27 @@ def test_overview_bytes_warning_and_uint64_large_id_col(
 
     captured = capsys.readouterr().out
     assert "values > 2^53 - 1" in captured
-    assert "Z=0..2 overview tiles total" in captured
-    assert "--columns" in captured
+    # Default v0.2 stores per-column lanes so viewers fetch only active columns without a wide-tile warning.
+    assert "Z=0..2 overview tiles total" not in captured
     assert res["overview_z0_2_bytes"] > 100
+
+    out_v01 = tmp_path / "large_ids_v01.arrowtiles"
+    res_v01 = build_generic(
+        input_parquet=src_pq,
+        output_path=out_v01,
+        x_col="x",
+        y_col="y",
+        id_col="source_id",
+        max_capacity=40,
+        max_zoom=4,
+        format_version="0.1",
+        temp_dir=tmp_path / "tmp_large_id_v01",
+        show_progress=False,
+    )
+    captured_v01 = capsys.readouterr().out
+    assert "Z=0..2 overview tiles total" in captured_v01
+    assert "--columns" in captured_v01
+    assert res_v01["overview_z0_2_bytes"] > 100
 
     val = validate_file(out_at, expected_input_rows=200)
     assert val.ok, val.errors

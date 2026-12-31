@@ -80,6 +80,7 @@ def test_lmsys_smoke_build_on_sample(mock_lmsys_parquet_path: Path, tmp_path: Pa
             max_capacity=2_000,
             max_zoom=8,
             custom_metadata=json.dumps(config),
+            format_version="0.1",
         )
 
     val = validate_file(output_archive, expected_input_rows=sample_limit)

@@ -1,4 +1,4 @@
-"""Test helper: write draft v0.2 archives (SPEC.md §7) in plain Python.
+"""Test helper: write v0.2 archives (SPEC.md §7) in plain Python.
 
 Slow and simple on purpose, and independent of the SQL the validator uses, so that each checks the other.
 """

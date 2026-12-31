@@ -1,4 +1,4 @@
-"""ArrowTiles v0.1 2-pass DuckDB + Rust (PyO3) builder (Phase 2 deterministic & single-scan preflight)."""
+"""ArrowTiles v0.1/v0.2 2-pass DuckDB + Rust (PyO3) builder (Phase 2 deterministic & single-scan preflight)."""
 
 from __future__ import annotations
 
@@ -21,9 +21,10 @@ import pyarrow.cffi as pc
 from arrowtiles._pieces import MAX_LANES
 
 SPEC_FORMAT = "arrowtiles"
-SPEC_VERSION = "0.1"
-SPEC_VERSION_LANES = "0.2"  # Draft (SPEC.md §7): separate columns, group counts, sums per area
-FORMAT_VERSIONS = (SPEC_VERSION, SPEC_VERSION_LANES)
+SPEC_VERSION_V01 = "0.1"
+SPEC_VERSION_LANES = "0.2"  # SPEC.md §7: separate columns, group counts, sums per area
+SPEC_VERSION = SPEC_VERSION_LANES
+FORMAT_VERSIONS = (SPEC_VERSION_V01, SPEC_VERSION_LANES)
 # Viewers read the rows per group and tile of a column in one go: at most about 8 MiB
 MAX_GROUP_ROWS = 1 << 23
 SPEC_TILING = "quadtree-2d"
@@ -424,7 +425,7 @@ def _parse_memory(text: str) -> int:
 
 
 class ArrowTilesBuilder:
-    """Two-pass out-of-core DuckDB + Rust ArrowTiles v0.1 builder."""
+    """Two-pass out-of-core DuckDB + Rust ArrowTiles (v0.1 & v0.2) builder."""
 
     def __init__(
         self,
@@ -682,7 +683,7 @@ class ArrowTilesBuilder:
         or not a column is stored in the archive: "warn" reports them, "drop" keeps one of each,
         "error" stops, "keep" skips the check.
 
-        `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds the rows
+        `format_version="0.2"` (default, SPEC.md §7) stores every column separately and adds the rows
         per group of each categorical column. `area` adds counts and sums per area, in the form of
         SPEC.md §7.5 without lane numbers.
         """
@@ -703,7 +704,7 @@ class ArrowTilesBuilder:
 
         if id_col is None or not str(id_col).strip():
             raise ValueError(
-                "ArrowTiles v0.1 requires an explicit deterministic integer 'id_col' "
+                "ArrowTiles requires an explicit deterministic integer 'id_col' "
                 "(e.g. id_col='row_id') when calling ArrowTilesBuilder.build()."
             )
 
@@ -797,7 +798,7 @@ class ArrowTilesBuilder:
             if len(categories) > MAX_CATEGORIES_CAP:
                 raise ValueError(
                     f"Categorical column '{cat_col}' has {len(categories)} categories "
-                    f"(max supported in v0.1 is {MAX_CATEGORIES_CAP})"
+                    f"(max supported is {MAX_CATEGORIES_CAP})"
                 )
             code_sql_type = "UTINYINT" if len(categories) <= 256 else "USMALLINT"
             pa_code_type = pa.uint8() if len(categories) <= 256 else pa.uint16()
@@ -1341,7 +1342,7 @@ def build_generic(
 ) -> dict[str, Any]:
     """Build a spec-compliant .arrowtiles archive from Parquet file(s) or glob.
 
-    `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds the rows per
+    `format_version="0.2"` (default, SPEC.md §7) stores every column separately and adds the rows per
     group. `area` then adds counts and sums of the rows below each tile: "auto" (default: the row
     count, and the sums of up to 8 number columns, the default colour column first), "none", or your
     own sums in the form of SPEC.md §7.5 without lane numbers.
@@ -1844,7 +1845,7 @@ def build_gaia(
 ) -> dict[str, Any]:
     """Build a spec-compliant Gaia Hammer-projection .arrowtiles archive (`phot_g_mean_mag ASC`).
 
-    `format_version="0.2"` (draft, SPEC.md §7) stores every column separately and adds counts and
+    `format_version="0.2"` (default, SPEC.md §7) stores every column separately and adds counts and
     sums of the stars below each tile: temperature, light, and light x colour in steps of 2
     magnitudes. `area` changes them ("none", or your own sums in the form of SPEC.md §7.5).
     """

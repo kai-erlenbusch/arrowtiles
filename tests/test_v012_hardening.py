@@ -36,6 +36,11 @@ def test_place_columns_come_first(tmp_path: Path, table: Path) -> None:
             duckdb.sql(f"COPY ({query}) TO '{src.as_posix()}' (FORMAT PARQUET)")
         build_generic(src, out, "x", "y", max_capacity=200, show_progress=False, **options)
         with ArrowTilesReader(out) as r:
+            assert r.metadata()["version"] == "0.2"
+            assert r.schema().names == ["x_u16", "y_u16", "row_id", "kind", "v"]
+
+        build_generic(src, out, "x", "y", max_capacity=200, format_version="0.1", show_progress=False, **options)
+        with ArrowTilesReader(out) as r:
             assert r.schema().names == ["row_id", "x_u16", "y_u16", "z", "kind", "v"]
             for (z, _, _), tile in r.iter_tiles():
                 assert set(tile["z"].to_pylist()) == {z}
@@ -47,24 +52,35 @@ def test_place_columns_come_first(tmp_path: Path, table: Path) -> None:
     )
     build_gaia(stars, out, show_progress=False)
     with ArrowTilesReader(out) as r:
+        assert r.schema().names[:4] == ["x_u16", "y_u16", "row_id", "phot_g_mean_mag"]
+    build_gaia(stars, out, format_version="0.1", show_progress=False)
+    with ArrowTilesReader(out) as r:
         assert r.schema().names[:5] == ["row_id", "x_u16", "y_u16", "z", "phot_g_mean_mag"]
 
 
 def test_damaged_tiles_are_noticed(tmp_path: Path, table: Path) -> None:
-    out = tmp_path / "out.arrowtiles"
-    build_generic(table, out, "x", "y", max_capacity=200, show_progress=False)
-    good = out.read_bytes()
-    with ArrowTilesReader(out) as r:
-        start, size = r.header()["tile_data_offset"], r.header()["tile_data_length"]
-        tiles = r.list_tiles()
-    bad = tmp_path / "bad.arrowtiles"
-    for step in range(40):
-        at = start + (size - 1) * step // 39
-        bad.write_bytes(good[:at] + bytes([good[at] ^ 0x10]) + good[at + 1 :])
-        with ArrowTilesReader(bad) as r, pytest.raises(Exception):
-            for tile in tiles:
-                r.read_tile(*tile)
-        assert not validate_file(bad).ok, f"validator missed the damaged byte at {at}"
+    for fmt in ("0.2", "0.1"):
+        out = tmp_path / f"out_{fmt}.arrowtiles"
+        build_generic(table, out, "x", "y", max_capacity=200, format_version=fmt, show_progress=False)
+        good = out.read_bytes()
+        with ArrowTilesReader(out) as r:
+            start, size = r.header()["tile_data_offset"], r.header()["tile_data_length"]
+            tiles = r.list_tiles()
+            meta = r.metadata()
+        bad = tmp_path / f"bad_{fmt}.arrowtiles"
+        for step in range(40):
+            at = start + (size - 1) * step // 39
+            # Invert all 8 bits so the corruption never lands solely on an unused Zstd sequence-mode bit.
+            bad.write_bytes(good[:at] + bytes([good[at] ^ 0xFF]) + good[at + 1 :])
+            with ArrowTilesReader(bad) as r, pytest.raises(Exception):
+                for tile in tiles:
+                    r.read_tile(*tile)
+                for grid_idx in range(len((meta.get("area") or {}).get("grids", []))):
+                    for tile in tiles:
+                        r.read_area(*tile, grid=grid_idx)
+                for group_col in meta.get("groups") or {}:
+                    r.read_groups(group_col)
+            assert not validate_file(bad).ok, f"validator missed the damaged byte at {at} ({fmt})"
 
 
 def test_grid_that_cannot_fit_is_refused_early(tmp_path: Path, table: Path) -> None:

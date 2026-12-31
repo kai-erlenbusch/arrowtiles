@@ -1,6 +1,6 @@
-# ArrowTiles Format Specification (`v0.1`, draft `v0.2`)
+# ArrowTiles Format Specification (`v0.1` and `v0.2`)
 
-**Status:** `v0.1` (2026-11-21). `v0.2` is a **draft** (2026-12-26): the Python reader and validator implement it, and the builder writes it with `--format 0.2`. The default is still `v0.1`.  
+**Status:** `v0.1` (2026-11-21); `v0.2` (2026-12-31, default).  
 **License:** Apache License 2.0 (see [`../LICENSE`](../LICENSE)).  
 **Media Type Profile:** PMTiles v3 (`TileType = Unknown`, `TileCompression = Zstd`) with schema-stripped Apache Arrow IPC `RecordBatch` payloads.
 
@@ -109,7 +109,7 @@ Metadata **MUST** record `"nominal_max_zoom"` (`u8`), `"tile_capacity"` (`u32`, 
 
 ---
 
-## 7. Version 0.2 (Draft): Lanes, Tables Without a Map, Stored Sums
+## 7. Version 0.2: Lanes, Tables Without a Map, Stored Sums
 
 A `v0.2` archive is still one PMTiles v3 file. It stores each column (or small group of columns) separately, so a viewer downloads only the columns it draws. It can also hold tables that have no map, and counts and sums that describe the rows a viewer has not loaded.
 

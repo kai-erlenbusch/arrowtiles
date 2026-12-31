@@ -1,4 +1,4 @@
-"""Draft v0.2 (SPEC.md §7): reader and validator, on archives written by `v02_writer`."""
+"""ArrowTiles v0.2 (SPEC.md §7): reader and validator, on archives written by `v02_writer`."""
 
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ def v01_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
         max_capacity=60,
         max_tile_rows=90,
         max_zoom=4,
+        format_version="0.1",
         show_progress=False,
     )
     assert validate_file(out).ok
@@ -366,6 +367,9 @@ BROKEN = {
         "'flux*colour' is wrong",
     ),
     "area on a tile that hides nothing": (_extra_area_piece, "exactly the"),
+    "null required_features": (lambda a: a.metadata.update(required_features=None), "expected list of strings"),
+    "non-list categories": (lambda a: a.metadata["stats"]["model"].update(categories=123), "categories"),
+    "bool total_rows": (lambda a: a.metadata.update(total_rows=True), "total_rows must be an integer"),
 }
 
 
@@ -407,8 +411,64 @@ def test_version_gates(full: Archive, v01_path: Path, tmp_path: Path) -> None:
     refuse("minor version", version="0.3")
     refuse("'lanes'", version="0.1")
     refuse("must list 'lanes'", required_features=[])
+    refuse("expected list of strings", required_features=None)
     refuse("tiling", tiling=None)
     refuse("octree", required_features=["lanes", "octree"])
+
+
+def test_corrupt_schemas_and_summary_lane_guards(full: Archive, tmp_path: Path) -> None:
+    """Untrusted schemas/values return ok=False without crashing, and reader rejects invalid summary lane refs."""
+    # 1. Nullable row_id must fail cleanly without DuckDB ConversionException
+    bad_rid = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    bad_rid.lanes, bad_rid.pieces = copy.deepcopy(full.lanes), dict(full.pieces)
+    helper = Archive({}, 0)
+    helper.lane("row_id", "columns", pa.schema([pa.field("row_id", pa.uint64(), nullable=True)]))
+    bad_rid.lanes[bad_rid.index("row_id")] = helper.lanes[0]
+    res_rid = validate_file(bad_rid.write(tmp_path / "nullable_rid.arrowtiles"))
+    assert not res_rid.ok and any("non-nullable" in e for e in res_rid.errors)
+
+    # 2. String-typed categorical column + duplicate 'sum' field + huge split payload value
+    bad_cat = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    bad_cat.lanes, bad_cat.pieces = copy.deepcopy(full.lanes), dict(full.pieces)
+    cat_idx = bad_cat.index("model")
+    helper = Archive({}, 0)
+    helper.lane("model", "columns", pa.schema([("model", pa.string())]))
+    bad_cat.lanes[cat_idx] = helper.lanes[0]
+    for k in [k for k in bad_cat.pieces if k // LANE_STEP == cat_idx]:
+        bad_cat.pieces[k] = pa.record_batch({"model": pa.repeat(pa.scalar("a", pa.string()), bad_cat.pieces[k].num_rows)})
+    res_cat = validate_file(bad_cat.write(tmp_path / "str_cat.arrowtiles"))
+    assert not res_cat.ok and any("must have type uint8" in e for e in res_cat.errors)
+
+    bad_dup = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    bad_dup.lanes, bad_dup.pieces = copy.deepcopy(full.lanes), dict(full.pieces)
+    helper = Archive({}, 0)
+    helper.lane("area.0.temp", "area", pa.schema([("sum", pa.float32()), ("sum", pa.float32())]))
+    bad_dup.lanes[bad_dup.index("area.0.temp")] = helper.lanes[0]
+    res_dup = validate_file(bad_dup.write(tmp_path / "dup_sum.arrowtiles"))
+    assert not res_dup.ok and any("must have columns" in e for e in res_dup.errors)
+
+    bad_oob = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    bad_oob.lanes, bad_oob.pieces = copy.deepcopy(full.lanes), dict(full.pieces)
+    _edit(bad_oob, "mag", "mag", lambda vals: [1e38, *vals[1:]])
+    bad_oob.metadata["area"]["grids"][1]["split"]["step"] = 1e20  # stats ok, now shrink step below 1e38/32768
+    bad_oob.metadata["stats"]["mag"].update(min=0.0, max=20.0)
+    bad_oob.metadata["area"]["grids"][1]["split"]["step"] = 2.0
+    res_oob = validate_file(bad_oob.write(tmp_path / "oob_split.arrowtiles"))
+    assert not res_oob.ok and any("Int16 range" in e for e in res_oob.errors)
+
+    # 3. ArrowTilesReader.read_area / read_groups reject negative indices and wrong lane kinds
+    bad_ref = Archive(copy.deepcopy(full.metadata), full.max_zoom)
+    bad_ref.lanes, bad_ref.pieces = copy.deepcopy(full.lanes), dict(full.pieces)
+    bad_ref.metadata["area"]["grids"][0]["lane"] = -1
+    bad_ref.metadata["groups"]["model"]["lane"] = 0  # points to 'place' ('columns'), not 'groups'
+    ref_path = bad_ref.write(tmp_path / "bad_ref.arrowtiles")
+    with ArrowTilesReader(ref_path) as r:
+        with pytest.raises(ValueError, match="Invalid area grid index"):
+            r.read_area(0, 0, 0, grid=-1)
+        with pytest.raises(ValueError, match="valid 'area' lane"):
+            r.read_area(0, 0, 0, grid=0)
+        with pytest.raises(ValueError, match="valid 'groups' lane"):
+            r.read_groups("model")
 
 
 def _with_unknown_lanes(full: Archive, at: int) -> Archive:

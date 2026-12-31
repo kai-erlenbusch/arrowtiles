@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "arrowtiles"
-version = "0.1.2"
-description = "DuckDB + Rust (PyO3) ArrowTiles v0.1 spatial pyramid builder, reader, and validator"
+version = "0.2.0"
+description = "DuckDB + Rust (PyO3) ArrowTiles v0.1/v0.2 spatial pyramid builder, reader, and validator"
 readme = "README.md"
 authors = [{ name = "Kai Erlenbusch", email = "erlenbusch@uchicago.edu" }]
 license = "Apache-2.0"

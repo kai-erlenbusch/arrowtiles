@@ -63,6 +63,7 @@ def test_build_generic_synthetic_roundtrip(tmp_path: Path) -> None:
         sort_col="score",
         memory_limit="2GB",
         temp_dir=str(temp_dir),
+        format_version="0.1",
     )
 
     assert output_arrowtiles.is_file()

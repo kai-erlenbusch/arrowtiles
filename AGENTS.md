@@ -6,7 +6,7 @@ Engineering context, wire-format invariants, and verification commands for AI co
 
 ## 1. Repository Scope & Sibling Boundary
 
-- **This repository (`arrowtiles`):** DuckDB + Rust (`PyO3`) `.arrowtiles` `v0.1` spatial pyramid builder, reference Python reader, validator, CLI (`arrowtiles`), and canonical wire-format specification ([`docs/SPEC.md`](docs/SPEC.md)).
+- **This repository (`arrowtiles`):** DuckDB + Rust (`PyO3`) `.arrowtiles` (`v0.1` & `v0.2`) spatial pyramid builder, reference Python reader, validator, CLI (`arrowtiles`), and canonical wire-format specification ([`docs/SPEC.md`](docs/SPEC.md)).
   - Target GitHub repository: `https://github.com/kai-erlenbusch/arrowtiles`
 - **Sibling repository (`deepgraph`):** Pure-WebGPU billion-point and graph visualization engine (`npm install deepgraph`) that streams `.arrowtiles` archives over HTTP Range requests.
   - Located locally at `../deepgraph` (or `../deepgraph-arrowtiles-sandbox` prior to local folder rename).
@@ -30,19 +30,19 @@ arrowtiles/
 ├── __init__.py              # Public Python API exports (`build_generic`, `build_gaia`, `ArrowTilesReader`, `validate_file`, ...)
 ├── __main__.py              # CLI entry point (`arrowtiles build | validate | inspect`)
 ├── builder.py               # DuckDB SQL preflight, Pass 1/2 orchestration & `--resume` manifest
-├── reader.py                # Reference reader for v0.1 and draft v0.2 (`list_tiles`, `read_tile`, `iter_tiles`, `read_block`, `read_area`, `read_groups`)
+├── reader.py                # Reference reader for v0.1 and v0.2 (`list_tiles`, `read_tile`, `iter_tiles`, `read_block`, `read_area`, `read_groups`)
 ├── _pieces.py               # Directory lookup, v0.2 lanes, unpacking and the cell rule (SPEC §7)
 ├── validator.py             # SPEC archive validator (`validate_file` -> `ValidationResult`)
-├── _validate_v02.py         # Draft v0.2 checks, called by `validator.py`
+├── _validate_v02.py         # v0.2 checks, called by `validator.py`
 └── _zstd.py                 # Zstandard decompression helper (Python 3.14+ stdlib compression.zstd + PyArrow fallback)
 arrowtiles-engine/
 ├── Cargo.toml               # `arrowtiles_core` PyO3 cdylib (`arrow`, `parquet`, `pmtiles`, `fast_hilbert`, `rayon`, `zstd`)
 ├── src/lib.rs               # Tile compression + PMTiles archive writer
 ├── src/regions.rs           # Region-by-region build: scatter, top tiles, region tiles, repeated rows
-├── src/summaries.rs         # Draft v0.2: one lane per column, rows per group, counts and sums per area
-└── src/packing.rs           # Draft v0.2: rearranges the bytes of number columns before Zstd (SPEC §7.2)
+├── src/summaries.rs         # v0.2: one lane per column, rows per group, counts and sums per area
+└── src/packing.rs           # v0.2: rearranges the bytes of number columns before Zstd (SPEC §7.2)
 docs/
-├── SPEC.md                  # Canonical wire-format specification (v0.1; §7 is the v0.2 draft)
+├── SPEC.md                  # Canonical wire-format specification (v0.1 & v0.2)
 ├── BENCHMARK_parquet_vs_arrowtiles.md  # HTTP Range & browser decode benchmarks vs. GeoParquet/Parquet
 └── PROGRESS_2026-11.md      # Chronological engineering ledger
 scripts/
@@ -56,7 +56,7 @@ tests/                       # Pytest unit, determinism, completeness & spec-gat
 ## 4. Wire-Format, Determinism & Security Invariants (`docs/SPEC.md`)
 
 1. **Forward/Backward Version & Feature Gates (`SPEC.md` §1 & §6.4):**
-   - While `major == 0`, readers and validators **must** reject any `minor` above the highest they implement. Python reader and validator: `"0.2"` (draft, SPEC §7) accepted, `"0.3"` rejected. The builder writes `"0.1"` by default and `"0.2"` with `--format 0.2`, and deepgraph rejects `"0.2"` until its loader supports it.
+   - While `major == 0`, readers and validators **must** reject any `minor` above the highest they implement. Python reader, validator, and `deepgraph >= 0.3.0`: `"0.1"` and `"0.2"` (SPEC §7) accepted, `"0.3"` rejected. The builder writes `"0.2"` by default and `"0.1"` with `--format 0.1` (`format_version="0.1"`).
    - v0.2 readers and validators **must** skip a lane whose `kind` they do not know, keep its position, and not check its schema, packing or pieces (SPEC §7.2). The validator warns. Additions a viewer can ignore stay `"0.2"`; anything it must understand to draw the rows needs a new required feature or version (SPEC §7.7).
    - v0.2 counts, sums and cells **must** be computed from the stored values, never the source values (SPEC §7.3). `arrowtiles-engine/src/summaries.rs` reads them back from the finished tiles and always adds in the same order. Do not add up in the order in which threads finish.
    - A v0.2 build stores the row counts and the sums of up to 8 number columns unless `--area none` is given (SPEC §7.5.8). A column that cannot be added up is left out of the sums and **must not** stop the build.

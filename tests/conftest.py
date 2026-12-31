@@ -207,6 +207,7 @@ def gaia_arrowtiles_path(_synthetic_fixtures_dir: Path) -> Path:
                 id_col="row_id",
                 max_capacity=64,
                 max_zoom=4,
+                format_version="0.1",
             )
     return fallback
 

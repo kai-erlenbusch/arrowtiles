@@ -268,6 +268,7 @@ def main() -> None:
             max_zoom=8,
             memory_limit="4GB",
             temp_dir=BENCH_DATA_DIR / "_tmp_lmsys_s",
+            format_version="0.1",
             show_progress=False,
         )
         lmsys_s_sec = time.perf_counter() - t0
@@ -295,6 +296,7 @@ def main() -> None:
                 max_zoom=10,
                 memory_limit="8GB",
                 temp_dir=BENCH_DATA_DIR / "_tmp_lmsys_full",
+                format_version="0.1",
                 show_progress=False,
             )
             build_sec = round(time.perf_counter() - t0, 2)
@@ -329,6 +331,7 @@ def main() -> None:
                 max_zoom=14,
                 memory_limit="24GB",
                 temp_dir=tmp_g100,
+                format_version="0.1",
                 show_progress=False,
             )
         finally:

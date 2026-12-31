@@ -99,6 +99,7 @@ def test_gaia_batch_schema_and_hammer_smoke_build(
             max_capacity=2_000,
             max_zoom=10,
             resume=False,
+            format_version="0.1",
         )
 
     val = validate_file(output_arrowtiles, expected_input_rows=sample_limit)

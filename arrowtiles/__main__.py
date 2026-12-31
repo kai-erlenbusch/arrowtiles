@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--categorical-cols",
         nargs="+",
         default=None,
-        help="Space- or comma-separated columns (including integer cluster IDs) to encode as v0.1 categoricals",
+        help="Space- or comma-separated columns (including integer cluster IDs) to encode as UInt8/UInt16 categoricals",
     )
     p_build.add_argument("--keep-source-xy", action="store_true", help="Retain raw source X/Y columns in tiles")
     p_build.add_argument(
@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=FORMAT_VERSIONS,
         default=SPEC_VERSION,
-        help="Archive format: 0.1 (default), or the 0.2 draft with separate columns and group counts",
+        help="Archive format: 0.2 (default: separate columns, group counts, and area sums) or 0.1",
     )
     p_build.add_argument(
         "--area",

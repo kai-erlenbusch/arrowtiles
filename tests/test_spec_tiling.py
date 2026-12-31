@@ -110,8 +110,17 @@ def test_spec_tiling_quadtree_2d_emitted_reserved_and_enforced(tmp_path: Path) -
         assert rdr.metadata().get("tiling") == SPEC_TILING == "quadtree-2d"
 
     # 3. Omitted `tiling` (existing v0.1 files) stays backward-compatible
+    v01_path = tmp_path / "pts_v01.arrowtiles"
+    build_generic(
+        input_parquet=pq_path,
+        output_path=v01_path,
+        x_col="x",
+        y_col="y",
+        format_version="0.1",
+        show_progress=False,
+    )
     omitted_path = tmp_path / "pts_omitted_tiling.arrowtiles"
-    _rewrite_metadata(out_path, omitted_path, lambda m: m.pop("tiling", None))
+    _rewrite_metadata(v01_path, omitted_path, lambda m: m.pop("tiling", None))
     res_omitted = validate_file(omitted_path)
     assert res_omitted.ok, res_omitted.errors
     with ArrowTilesReader(omitted_path) as rdr_omitted:
@@ -169,9 +178,18 @@ def test_spec_0x_minor_version_and_required_features_gates(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="Invalid ArrowTiles version"):
         ArrowTilesReader(bad_ver_path)
 
-    # 4. Empty `required_features: []` is accepted cleanly in v0.1
+    # 4. Empty `required_features: []` is accepted cleanly in v0.1 (and rejected in v0.2 where `"lanes"` is mandatory)
+    v01_feat_src = tmp_path / "pts_v01_feat.arrowtiles"
+    build_generic(
+        input_parquet=pq_path,
+        output_path=v01_feat_src,
+        x_col="x",
+        y_col="y",
+        format_version="0.1",
+        show_progress=False,
+    )
     empty_feat_path = tmp_path / "pts_empty_feat.arrowtiles"
-    _rewrite_metadata(out_path, empty_feat_path, lambda m: m.__setitem__("required_features", []))
+    _rewrite_metadata(v01_feat_src, empty_feat_path, lambda m: m.__setitem__("required_features", []))
     res_empty_feat = validate_file(empty_feat_path)
     assert res_empty_feat.ok, res_empty_feat.errors
     with ArrowTilesReader(empty_feat_path) as rdr_empty:

@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.80+-blue.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.10+-yellow.svg)](https://www.python.org/)
 
-**ArrowTiles** (`pip install arrowtiles`) is a deterministic DuckDB + Rust (`PyO3`) spatial pyramid builder, reference reader, and validator that packs multi-million to billion-row Parquet datasets (verified end-to-end on **`1,348,176,623` local ESA Gaia DR3 stars** from the 1.8B-star survey and **`2,835,490` LMSys UMAP embeddings**) into single-file, HTTP Range-streamable **`.arrowtiles` (`v0.1`)** archives.
+**ArrowTiles** (`pip install arrowtiles`) is a deterministic DuckDB + Rust (`PyO3`) spatial pyramid builder, reference reader, and validator that packs multi-million to billion-row Parquet datasets (verified end-to-end on **`1,348,176,623` local ESA Gaia DR3 stars** from the 1.8B-star survey and **`2,835,490` LMSys UMAP embeddings**) into single-file, HTTP Range-streamable **`.arrowtiles` (`v0.2` default, plus `v0.1`)** archives.
 
 - **Wire-Format Specification:** [`docs/SPEC.md`](docs/SPEC.md)
 - **`1.35B` Gaia Hardware Crucible & Dual-GPU Benchmarks (`v0.1.1`):** [`docs/BENCHMARK_v011_crucible.md`](docs/BENCHMARK_v011_crucible.md)
@@ -88,14 +88,14 @@ arrowtiles build \
   --input "gaia_batches/*.parquet" \
   --output "gaia.arrowtiles"
 
-# 3. Validate an .arrowtiles archive against SPEC.md v0.1 (human report or --json):
+# 3. Validate an .arrowtiles archive against SPEC.md v0.1 / v0.2 (human report or --json):
 arrowtiles validate "embeddings.arrowtiles"
 
 # 4. Inspect PMTiles header, Arrow schema, and JSON metadata:
 arrowtiles inspect "embeddings.arrowtiles"
 ```
 
-> **Wide Tables & `--columns`:** Each `.arrowtiles` `v0.1` tile packs all retained columns into one Arrow IPC `RecordBatch` so browsers fetch an entire tile in **1 HTTP Range request**. On wide 30+-column tables, pass **`--columns <col1> <col2> ...`** (space- or comma-separated) to retain only the columns needed for visual encoding and keep `Z=0..2` overview bytes below `10 MiB`.
+> **Per-Column Lanes & `--columns`:** In `.arrowtiles` `v0.2` (the default), each column is stored in its own lane (`g * 2^41 + tile_id`) with lossless byte-shuffle / delta-shuffle packing, so browsers download only `place` + the active visual column (`~2.0 MB` instead of `40+ MB` on a 38-column table) and append extra columns on demand. Pass `--columns <col1> <col2> ...` whenever you want to omit cold columns from the archive altogether (or to keep single-RecordBatch `--format 0.1` overview tiles below `10 MiB`).
 
 ### Key `arrowtiles build` Options
 
@@ -116,7 +116,7 @@ arrowtiles inspect "embeddings.arrowtiles"
 | `--keep-source-xy` | Retain raw `Float32`/`Float64` source X/Y columns alongside quantized `x_u16`/`y_u16`. |
 | `--keep-float64` | Retain `Float64` (`DOUBLE`) payload columns instead of downcasting in-range floats to `Float32`. |
 | `--temp-dir`, `--resume` | Keep the Pass 1 regions in `--temp-dir` and reuse them on `--resume` if the input and settings still match. Needs about 100 bytes of free disk per row on a Gaia-like table. |
-| `--format` | `0.1` (default) or `0.2` (**draft**, may still change, and `deepgraph` cannot open it yet): stores every column separately, so a viewer downloads only the columns it draws, packs numbers better without rounding them, and adds the number of rows per category. |
+| `--format` | `0.2` (default) or `0.1`: `0.2` stores every column in its own lane (so viewers download only the columns they draw), packs numbers losslessly via byte-shuffle / delta-shuffle, and stores per-tile category counts (`groups`) and sub-tile `32×32` `area` counts & sums. |
 | `--area` | With `--format 0.2`: counts and sums of the rows below each tile, so a viewer can show what it has not loaded yet. `auto` (default: the row count, and the sums of up to 8 number columns; with `--preset gaia`: temperature, light and colour of hidden stars), `none`, or your own as JSON, see [`docs/SPEC.md`](docs/SPEC.md) §7.5. |
 | `--repeated-rows` | Rows equal to another in every column of the source except the row id, including columns that are not stored in the archive: `warn` (default, count them), `drop` (keep one of each), `error`, or `keep` (skip the check). |
 
@@ -127,7 +127,7 @@ arrowtiles inspect "embeddings.arrowtiles"
 ```python
 from arrowtiles import ArrowTilesReader, build_gaia, build_generic, validate_file
 
-# 1. Build a v0.1 archive from Parquet:
+# 1. Build a v0.2 archive (default, with per-column lanes + 32x32 area counts & sums) from Parquet:
 summary = build_generic(
     input_parquet="embeddings.parquet",
     output_path="embeddings.arrowtiles",
@@ -137,14 +137,14 @@ summary = build_generic(
     sampling="proportional",
 )
 
-# 2. Validate SPEC.md v0.1 invariants:
+# 2. Validate SPEC.md v0.1 / v0.2 invariants:
 report = validate_file("embeddings.arrowtiles")
 assert report.ok, report.errors
 
 # 3. Inspect metadata and read decoded pyarrow.Table tiles:
 with ArrowTilesReader("embeddings.arrowtiles") as reader:
     header = reader.header()       # PMTiles v3 header dict (max_zoom, num_addressed_tiles, ...)
-    meta = reader.metadata()       # ArrowTiles v0.1 JSON metadata (bounds, stats, priority, ...)
+    meta = reader.metadata()       # ArrowTiles JSON metadata (version, bounds, stats, priority, area, ...)
     schema = reader.schema()       # pyarrow.Schema of stored tile columns
     coords = reader.list_tiles()   # [(z, x, y), ...] non-empty tile coordinates
 
@@ -160,11 +160,42 @@ For contributor invariants and wire-format rules, see [`AGENTS.md`](AGENTS.md) a
 
 ---
 
+## Version Compatibility & Format Comparison
+
+### Version Compatibility
+
+| Package | Version | Writes `.arrowtiles` | Reads / Validates `.arrowtiles` | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`arrowtiles`** (PyPI) | `0.2.x` | **`0.2` (default)** or `0.1` | **`0.1` and `0.2`** | Per-column lanes, lossless byte-shuffle / delta-shuffle packing, `groups` counts, and default `32×32` `area` counts & sums |
+| **`arrowtiles`** (PyPI) | `0.1.x` | `0.1` | `0.1` only | All columns packed together per tile |
+| **`deepgraph`** (npm) | `0.3.x` | — | **`0.1` and `0.2`** | Density-accurate default look on `0.2` archives with `area` counts, `plot.getDensityInfo()`, and forward-compatible unknown-lane skipping |
+| **`deepgraph`** (npm) | `0.1.x` – `0.2.x` | — | `0.1` only | Rejects `0.2` (`required_features: ["lanes"]`) |
+| **`pydeepgraph`** (PyPI) | `0.3.x` | **`0.2` (default)** or `0.1` | **`0.1` and `0.2`** | Requires `arrowtiles >= 0.2.0`; isolated `0.2` vs `0.1` cache digests |
+| **`pydeepgraph`** (PyPI) | `0.1.x` – `0.2.x` | `0.1` | `0.1` only | Requires `arrowtiles >= 0.1.1` |
+
+### `.arrowtiles 0.2` Compared With Well-Ordered Parquet
+
+We benchmarked `.arrowtiles 0.2` head-to-head against tuned single-file Parquet layouts ([Cloud-Optimized GeoParquet](https://github.com/Kanahiro/cloud-optimized-geoparquet) coarse-to-fine Hilbert order and whole-tile spatial order, Zstd level 3, `16 kB` Range coalescing, identical worker count and `@uwdata/flechette` / typed-array decoders) over a throttled **`50 ms` RTT, `50 Mbit/s` HTTP/2** link:
+
+| Workload (`50 ms`, `50 Mbit/s` HTTP/2) | `.arrowtiles 0.2` | Tuned Parquet | Time Ratio (`Parquet / 0.2`) | File Size (`0.2` vs Parquet) |
+| :--- | ---: | ---: | :---: | :---: |
+| **LMSys (`2.84M` rows, `38` columns)** — first picture | `501–505 ms` | **`415 ms`** | `0.93–0.95×` overall | `165.9 MB` vs **`159.0–159.1 MB`** |
+| LMSys — switch colour column / median zoom | **`78 ms`** / `272 ms` | `82 ms` / **`269 ms`** | (close; Parquet slightly faster overall) | (includes `0.2` `area` & `groups` summaries) |
+| **Gaia (`135M` stars, 9 dense regions)** — first picture | **`207 ms`** | `263 ms` | **`1.15×`** (indexes pre-read) / **`1.42×`** (all index reads counted) | **`2,926 MB`** vs `2,962–2,976 MB` |
+| Gaia (`135M` stars) — median deep zoom across 9 landmarks | **`3.00 s`** | `3.69 s` | ~`20%` fewer bytes downloaded per zoom | (includes `32×32` `0.2` light & colour grids) |
+| **Full Gaia (`1.35B` stars, `36,931` tiles)** — cold first picture | **`0.61 s`** (`33 kB` root index) | `0.77 s` (`4M`-row groups, `213 kB`) – `1.53 s` (`262k` COGP default, `3.39 MB`) | **`1.27–1.42×`** | — |
+
+**Summary of trade-offs:**
+- **Raw speed and file size are close on multi-million-row tables:** On `2.84M`-row wide tables (LMSys), well-ordered Parquet is ~`5–7%` faster overall and opens directly in DuckDB, PyArrow, Polars, and pandas without a dedicated reader.
+- **Where `.arrowtiles 0.2` adds value:** On `100M–1.35B`-row priority-ordered datasets (such as Gaia), `0.2`'s within-tile `16-bit` coordinates, delta-shuffled priority column, and `33 kB` PMTiles root directory cut cold startup and deep-zoom transfers by ~`20–30%`. More importantly, `.arrowtiles 0.2` natively embeds **per-tile `32×32` unloaded row counts and column sums (`"area"`) plus exact per-tile category counts (`"groups"`)** in the same archive—keeping overview brightness, averages, and category totals accurate when <`1%` of rows are loaded, without losing those summaries when another tool rewrites a Parquet file.
+
+---
+
 ## Roadmap
 
-- **2.5D Extrusion & 3D Octree Tiling (`tiling: "octree-3d"`):** Extending the 53-bit PMTiles `tile_id` curve and `xyz_u16` quantization to volumetric 3D point clouds while `v0.1` readers cleanly gate on `"tiling"` and `"required_features"`.
-- **Format `v0.2` (draft):** Every column stored separately, plus stored counts and sums, in one file. The builder, reader and validator support it (`--format 0.2`). Next: tables without a map, and support in `deepgraph`.
-- **Python / Jupyter Integration (`pydeepgraph`):** Interactive `anywidget` embedding powered by `deepgraph` and `ArrowTilesReader`.
+- **Serverless Row Text & 1-Hop Link Lanes (`v0.2`-compatible lane kinds):** Single-Range-request lookup of clicked-row conversations/abstracts and 1-hop graph neighbors inside the same `.arrowtiles` file while older `v0.2` readers skip unknown lane kinds cleanly.
+- **2.5D Extrusion & 3D Octree Tiling (`tiling: "octree-3d"`):** Extending the 53-bit PMTiles `tile_id` curve and `xyz_u16` quantization to volumetric 3D point clouds.
+- **Python / Marimo & Jupyter Integration (`pydeepgraph`):** Interactive `anywidget` embedding powered by `deepgraph` (`0.3.0+`) and `arrowtiles` (`0.2.0+`).
 - **Loadable DuckDB Extension:** Native `COPY (...) TO 'out.arrowtiles' (FORMAT ARROWTILES)` SQL sink.
 
 ---

@@ -23,7 +23,7 @@ Written by Claude Code. **Your role:** review this work first, then take over as
 | | ArrowTiles | Deepgraph |
 | :-- | :-- | :-- |
 | What it is | DuckDB + Rust builder for one-file `.arrowtiles` archives | WebGPU viewer that streams those archives |
-| Folder | `D:\exploratory\duckdb-extension\duckdb-arrowtiles` | `D:\exploratory\duckdb-extension\deepgraph-arrowtiles-sandbox` |
+| Folder | `<workspace>/duckdb-arrowtiles` | `<workspace>/deepgraph-arrowtiles-sandbox` |
 | Branch and commit | `main` at `43e89b6` (= `origin/main`), plus uncommitted work | `engine-app-split` at `2664c90`, 5 commits ahead of `main` |
 | Latest tag | `v0.1.1` | `v0.1.3` |
 | Uncommitted | 11 changed files (+452 / -1,002 lines) and new files, including `regions.rs` (1,451 lines) | None |
@@ -193,7 +193,7 @@ npm run dev -- --port 5180
 
 The last command opens the Gaia app at `http://localhost:5180/`. It is not running at the moment.
 
-To compare against the old builder, `D:\exploratory\duckdb-extension\_scratch_build\old` holds the old package and its compiled engine, and `base.py` and `base_old.py` in the folder above run the same build with each. Corrected 2026-12-24: do not delete `_scratch_build`. It now also holds the only copy of the DuckDB extension proof (log [`2026-12-24_02`](2026-12-24_02_AUDIT_all_duckdb-extension-handoff-to-antigravity.md)).
+To compare against the old builder, `<workspace>/_scratch_build/old` holds the old package and its compiled engine, and `base.py` and `base_old.py` in the folder above run the same build with each. Corrected 2026-12-24: do not delete `_scratch_build`. It now also holds the only copy of the DuckDB extension proof (log [`2026-12-24_02`](2026-12-24_02_AUDIT_all_duckdb-extension-handoff-to-antigravity.md)).
 
 ## 10. Hard rules
 

@@ -1,4 +1,4 @@
-"""ArrowTiles v0.1 Python package: builder, reference reader, and archive validator."""
+"""ArrowTiles v0.1 and v0.2 Python package: builder, reference reader, and archive validator."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ try:
 except ImportError:
     _core = None  # type: ignore[assignment]
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 __all__ = [
     "SPEC_FORMAT",

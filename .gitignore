@@ -1,5 +1,6 @@
 # Rust and Cargo
 target/
+dist/
 
 # Python
 __pycache__/
@@ -38,6 +39,7 @@ logs/*
 *.txt
 
 # Ide and OS
+.claude/
 .vscode/
 .idea/
 .DS_Store

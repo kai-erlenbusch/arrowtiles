@@ -29,7 +29,7 @@ SELECT model, count(*) FROM 'map.arrowtiles' WHERE x BETWEEN 2 AND 3 GROUP BY mo
 
 | What | Where | Saved in Git? |
 | :-- | :-- | :-- |
-| The proof (1,359 lines of Rust, plus tests) | `D:\exploratory\duckdb-extension\_scratch_build\arrowtiles-extension-proof` | **No. This is the only copy** |
+| The proof (1,359 lines of Rust, plus tests) | `<workspace>/_scratch_build/arrowtiles-extension-proof` | **No. This is the only copy** |
 | ArrowTiles builder work, including `regions.rs` | `duckdb-arrowtiles`, `main` at `43e89b6` | **No. 11 changed files and the new ones are uncommitted** |
 | Deepgraph | `deepgraph-arrowtiles-sandbox`, `engine-app-split` at `7403a78` | Yes, locally. Not pushed |
 

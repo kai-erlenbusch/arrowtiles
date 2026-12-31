@@ -1,4 +1,4 @@
-"""The builder's draft v0.2 output (SPEC.md §7), checked against the plain-Python writer in `v02_writer.py`."""
+"""The builder's v0.2 output (SPEC.md §7), checked against the plain-Python writer in `v02_writer.py`."""
 
 from __future__ import annotations
 
@@ -380,7 +380,16 @@ def test_presets_and_command_line(tmp_path: Path) -> None:
     mine = {"cells": 4, "grids": [{"lane": 7, "sums": [{"name": "b", "column": "bp_rp", "lane": 9}]}]}
     assert main([*table, "--format", "0.2", "--area", json.dumps(mine)]) == 0 and validate_file(out).ok
     assert described() == {"cells": 4, "grids": [{"sums": [{"name": "b", "column": "bp_rp"}]}]}
-    assert main(table) == 0
+    # Default format is now 0.2 (for both CLI without `--format` and Python `build_generic` / `build_gaia`),
+    # while explicit `--format 0.1` / `format_version="0.1"` writes v0.1 unchanged:
+    assert main(table) == 0 and validate_file(out).ok and _sha(out) == default
+    with ArrowTilesReader(out) as r:
+        assert r.metadata()["version"] == "0.2" and "lanes" in r.metadata()
+    build_generic(stars, out, x_col="ra", y_col="dec", max_capacity=300, show_progress=False)
+    assert _sha(out) == default
+    build_gaia(stars, out, max_capacity=300, show_progress=False)
+    assert described() == GAIA_AREA and validate_file(out).ok
+    assert main([*table, "--format", "0.1"]) == 0 and validate_file(out).ok
     with ArrowTilesReader(out) as r:
         assert r.metadata()["version"] == "0.1" and "lanes" not in r.metadata()
 
