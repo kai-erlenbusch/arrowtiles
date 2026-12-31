@@ -128,7 +128,8 @@ class V02Validator:
             return self.scan
         with duckdb.connect() as con:
             con.register("rows_view", rows)
-            con.execute("CREATE TEMP TABLE r AS SELECT * FROM rows_view")
+            con.execute("CREATE TEMP TABLE r AS SELECT * FROM rows_view").fetchall()
+            con.unregister("rows_view")
             self._check_row_ids(con)
             if not self.is_map:
                 self._check_blocks(con)
@@ -544,7 +545,7 @@ class V02Validator:
     # ---- checks across tiles --------------------------------------------------------------------
 
     def _check_row_ids(self, con: duckdb.DuckDBPyConnection) -> None:
-        total, distinct = con.execute("SELECT count(*), count(DISTINCT row_id) FROM r").fetchone()
+        total, distinct = con.execute("SELECT count(*), count(DISTINCT row_id) FROM r").fetchall()[0]
         if total != distinct:
             self.errors.append(f"Global row_id uniqueness violated: {distinct} distinct row_ids across {total} rows")
 
@@ -559,7 +560,7 @@ class V02Validator:
         bad = con.execute(
             f"""WITH b AS (SELECT __t AS t, min(k) AS lo, max(k) AS hi FROM (SELECT __t, {rank} AS k FROM r) GROUP BY 1)
                 SELECT min(t) FROM (SELECT t, lo, lag(hi) OVER (ORDER BY t) AS before FROM b) WHERE lo <= before"""
-        ).fetchone()[0]
+        ).fetchall()[0][0]
         if bad is not None:
             self.errors.append(f"Block {bad} holds rows that rank before rows of the block in front of it")
 
@@ -574,7 +575,7 @@ class V02Validator:
                          w AS (SELECT *, row_number() OVER (ORDER BY tile, code NULLS LAST) - 1 AS i FROM t)
                     SELECT count(*) FROM w FULL JOIN stored s ON w.i = s.i
                     WHERE w.tile IS DISTINCT FROM s.tile OR w.code IS DISTINCT FROM s.code OR w.n IS DISTINCT FROM s.n"""
-            ).fetchone()[0]
+            ).fetchall()[0][0]
             con.unregister("stored")
             if wrong:
                 self.errors.append(f"groups['{name}'] does not match the rows ({wrong} entries differ or are out of order)")
@@ -654,7 +655,7 @@ class V02Validator:
             raw_pos = f"floor(({number(split['column'])}) / {float(split['step'])!r})"
             oob = con.execute(
                 f"SELECT count(*) FROM r WHERE ({raw_pos}) < -32768 OR ({raw_pos}) > 32767"
-            ).fetchone()[0]
+            ).fetchall()[0][0]
             if oob:
                 self.errors.append(
                     f"{label}.split: {oob} row(s) of '{split['column']}' do not fit in an Int16 range with step {split['step']}"
@@ -702,18 +703,18 @@ class V02Validator:
                                   {''.join(', ' + s for s in selects)}
                            FROM g WHERE (gx >> {q}, gy >> {q}) IN (SELECT (ax, ay) FROM stored) GROUP BY ALL)
                 SELECT *, row_number() OVER (PARTITION BY ax, ay ORDER BY rg NULLS LAST, cell) - 1 AS i FROM a"""
-        )
+        ).fetchall()
         wrong = con.execute(
             f"""SELECT count(*) FROM truth FULL JOIN stored ON truth.ax = stored.ax AND truth.ay = stored.ay AND truth.i = stored.i
                 WHERE truth.cell IS DISTINCT FROM stored.cell OR truth.n IS DISTINCT FROM stored.n
                    OR truth.rg IS DISTINCT FROM {stored_range}"""
-        ).fetchone()[0]
+        ).fetchall()[0][0]
         if wrong:
             self.errors.append(f"{label}: {wrong} cells have the wrong count, place or order")
             return
         for item, what, test in tests:
             wrong = con.execute(
                 f"SELECT count(*) FROM truth JOIN stored USING (ax, ay, i) WHERE {test}"
-            ).fetchone()[0]
+            ).fetchall()[0][0]
             if wrong:
                 self.errors.append(f"{label}: sum {item['name']!r} is wrong in {wrong} cells ({what})")

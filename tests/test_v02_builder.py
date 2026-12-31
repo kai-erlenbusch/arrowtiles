@@ -223,7 +223,7 @@ def test_dropped_repeats_are_not_counted(tmp_path: Path) -> None:
         assert list(zip(stat["categories"], stat["counts"])) == want
         top = r.read_area(0, 0, 0)
         assert top is not None and sum(top["n"].to_pylist()) == ROWS
-        whole = duckdb.sql(f"SELECT sum(mag::DOUBLE) FROM ({QUERY})").fetchone()[0]
+        whole = duckdb.sql(f"SELECT sum(mag::DOUBLE) FROM ({QUERY})").fetchall()[0][0]
         assert math.fsum(top["mag.sum"].to_pylist()) == pytest.approx(whole, rel=1e-6)
 
 
