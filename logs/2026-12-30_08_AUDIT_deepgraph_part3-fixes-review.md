@@ -18,8 +18,8 @@ All three faults are fixed. The fixes brought in one new visible fault and one s
 
 | Fault | Result |
 | --- | --- |
-| Given settings are ignored | Fixed. 13 settings, coloured by number and by category, given at the start, and by number also given later: each one works in the new look or gives the old look. `size: null` keeps the new look. |
-| Switching away and back loses the look | Fixed. 7 ways of switching on LMSys and one on a 0.1 file with its own `opticalTone`: 0 pixels changed. |
+| Given settings are ignored | Fixed. 13 settings, coloured by number and by category, given at the start, and by number also given later: each one works in the new look or gives the old look, except `opticalTone` at the start (see below). `size: null` keeps the new look. |
+| Switching away and back loses the look | Fixed. 6 ways of switching on LMSys and one on a 0.1 file with its own `opticalTone`: 0 pixels changed. |
 | Dark tables | Fixed. Only x and y, one value, `color: null`: light grey on dark, dark grey on white. Also clear on a mid-grey background. |
 
 README and `examples/embed.html` now start without settings that turn the new look off.
